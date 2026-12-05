@@ -12,13 +12,24 @@ use crate::auth::Challenge;
 /// Refresh this long before the access token lapses.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
-type RefreshHook = Box<dyn Fn(&OAuthTokens) + Send + Sync>;
+/// Where tokens outlive one authorizer, shared with whoever else holds them.
+///
+/// Servers rotate refresh tokens: once anyone refreshes, every other copy of
+/// the old refresh token is dead. Before refreshing, the authorizer reads the
+/// store and adopts newer tokens instead of spending a stale one.
+pub trait TokenStore: Send + Sync + 'static {
+    /// The tokens stored now, or `None` when there are none.
+    fn load(&self) -> Option<OAuthTokens>;
+
+    /// Keep freshly refreshed tokens.
+    fn save(&self, tokens: &OAuthTokens);
+}
 
 /// Bearer tokens for the HTTP transport, refreshed as they expire.
 pub struct OAuthAuthorizer {
     client: OAuthClient,
     tokens: Mutex<OAuthTokens>,
-    on_refresh: Option<RefreshHook>,
+    store: Option<Box<dyn TokenStore>>,
 }
 
 impl OAuthAuthorizer {
@@ -26,14 +37,14 @@ impl OAuthAuthorizer {
         Self {
             client,
             tokens: Mutex::new(tokens),
-            on_refresh: None,
+            store: None,
         }
     }
 
-    /// Called with every refreshed set of tokens, to persist them.
+    /// Share tokens through `store`.
     #[must_use]
-    pub fn on_refresh(mut self, hook: impl Fn(&OAuthTokens) + Send + Sync + 'static) -> Self {
-        self.on_refresh = Some(Box::new(hook));
+    pub fn store(mut self, store: impl TokenStore) -> Self {
+        self.store = Some(Box::new(store));
         self
     }
 
@@ -42,15 +53,25 @@ impl OAuthAuthorizer {
         self.tokens.lock().await.clone()
     }
 
-    async fn refresh(&self, tokens: &mut OAuthTokens) -> bool {
+    /// Fresh credentials in `tokens`, adopted from the store when someone
+    /// else already refreshed, otherwise from the authorization server.
+    async fn renew(&self, tokens: &mut OAuthTokens) -> bool {
+        if let Some(stored) = self.store.as_ref().and_then(|store| store.load())
+            && stored.access_token != tokens.access_token
+        {
+            *tokens = stored;
+            if !tokens.expires_within(EXPIRY_MARGIN) {
+                return true;
+            }
+        }
         if tokens.refresh_token.is_none() {
             return false;
         }
         match self.client.refresh(tokens).await {
             Ok(fresh) => {
                 *tokens = fresh;
-                if let Some(hook) = &self.on_refresh {
-                    hook(tokens);
+                if let Some(store) = &self.store {
+                    store.save(tokens);
                 }
                 true
             }
@@ -66,6 +87,7 @@ impl std::fmt::Debug for OAuthAuthorizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuthAuthorizer")
             .field("client", &self.client)
+            .field("store", &self.store.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -75,7 +97,7 @@ impl Authorizer for OAuthAuthorizer {
         Box::pin(async move {
             let mut tokens = self.tokens.lock().await;
             if tokens.expires_within(EXPIRY_MARGIN) {
-                self.refresh(&mut tokens).await;
+                self.renew(&mut tokens).await;
             }
             Ok(Some(tokens.authorization()))
         })
@@ -94,7 +116,7 @@ impl Authorizer for OAuthAuthorizer {
             if rejected != Some(tokens.authorization().as_str()) {
                 return Ok(true);
             }
-            Ok(self.refresh(&mut tokens).await)
+            Ok(self.renew(&mut tokens).await)
         })
     }
 }

@@ -386,24 +386,12 @@ async fn the_authorizer_refreshes_expired_tokens_and_rejected_ones_once() {
         .await
         .unwrap()
         .client(ClientCredentials::public("client-1"));
-    let persisted = Arc::new(Mutex::new(Vec::new()));
-    let authorizer = OAuthAuthorizer::new(
-        client,
-        OAuthTokens {
-            access_token: "access-1".into(),
-            refresh_token: Some("refresh-1".into()),
-            expires_at: Some(1),
-            scope: None,
-        },
-    )
-    .on_refresh({
-        let persisted = Arc::clone(&persisted);
-        move |tokens| persisted.lock().unwrap().push(tokens.access_token.clone())
-    });
+    let store = MemoryStore::default();
+    let authorizer = OAuthAuthorizer::new(client, expired_tokens()).store(store.clone());
 
     let header = authorizer.authorization().await.unwrap();
     assert_eq!(header.as_deref(), Some("Bearer access-2"));
-    assert_eq!(*persisted.lock().unwrap(), ["access-2"]);
+    assert_eq!(store.saved(), ["access-2"]);
 
     let challenge = Challenge::default();
     assert!(
@@ -436,6 +424,87 @@ async fn the_authorizer_refreshes_expired_tokens_and_rejected_ones_once() {
             .unauthorized(Some("Bearer access-2"), &insufficient)
             .await
             .unwrap()
+    );
+}
+
+#[derive(Clone, Default)]
+struct MemoryStore(Arc<Mutex<Vec<OAuthTokens>>>);
+
+impl MemoryStore {
+    fn saved(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|tokens| tokens.access_token.clone())
+            .collect()
+    }
+}
+
+impl TokenStore for MemoryStore {
+    fn load(&self) -> Option<OAuthTokens> {
+        self.0.lock().unwrap().last().cloned()
+    }
+
+    fn save(&self, tokens: &OAuthTokens) {
+        self.0.lock().unwrap().push(tokens.clone());
+    }
+}
+
+fn expired_tokens() -> OAuthTokens {
+    OAuthTokens {
+        access_token: "access-1".into(),
+        refresh_token: Some("refresh-1".into()),
+        expires_at: Some(1),
+        scope: None,
+    }
+}
+
+#[tokio::test]
+async fn a_second_holder_adopts_a_rotated_refresh_instead_of_spending_a_dead_token() {
+    let mut routes = spec_routes();
+    routes.insert(
+        "/oauth/token",
+        (
+            StatusCode::OK,
+            json!({"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600}),
+        ),
+    );
+    let (http, seen) = server(routes);
+    let client = discover_with(http, ENDPOINT, None)
+        .await
+        .unwrap()
+        .client(ClientCredentials::public("client-1"));
+    let store = MemoryStore::default();
+    let first = OAuthAuthorizer::new(client.clone(), expired_tokens()).store(store.clone());
+    let second = OAuthAuthorizer::new(client, expired_tokens()).store(store.clone());
+
+    assert_eq!(
+        first.authorization().await.unwrap().as_deref(),
+        Some("Bearer access-2")
+    );
+    assert_eq!(
+        second.authorization().await.unwrap().as_deref(),
+        Some("Bearer access-2")
+    );
+    assert!(
+        second
+            .unauthorized(Some("Bearer access-1"), &Challenge::default())
+            .await
+            .unwrap()
+    );
+
+    let refreshes: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|seen| seen.path == "/oauth/token")
+        .map(|seen| form(&seen.body)["refresh_token"].clone())
+        .collect();
+    assert_eq!(refreshes, ["refresh-1"]);
+    assert_eq!(
+        second.tokens().await.refresh_token.as_deref(),
+        Some("refresh-2")
     );
 }
 

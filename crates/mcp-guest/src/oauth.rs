@@ -23,6 +23,7 @@ mod loopback;
 mod pkce;
 
 pub use authorizer::OAuthAuthorizer;
+pub use authorizer::TokenStore;
 pub use client::ClientCredentials;
 pub use client::ClientRegistration;
 pub use client::OAuthClient;

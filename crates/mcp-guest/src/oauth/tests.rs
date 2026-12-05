@@ -627,3 +627,27 @@ fn tokens_round_trip_without_leaking_in_debug() {
     assert_eq!(stored, tokens);
     assert!(!format!("{tokens:?}").contains("secret"));
 }
+
+#[test]
+fn a_pasted_redirect_completes_like_the_listener() {
+    let callback = Callback::from_redirect(
+        " http://127.0.0.1:1/callback?code=c%2B1&state=s1&iss=https%3A%2F%2Fa ",
+        "s1",
+    )
+    .unwrap();
+    assert_eq!(callback.code, "c+1");
+    assert_eq!(callback.iss.as_deref(), Some("https://a"));
+
+    assert_matches!(
+        Callback::from_redirect("http://127.0.0.1:1/callback?code=c&state=forged", "s1"),
+        Err(OAuthError::Callback(_))
+    );
+    assert_matches!(
+        Callback::from_redirect("http://x/callback?error=access_denied&state=s1", "s1"),
+        Err(OAuthError::Provider { error, .. }) if error == "access_denied"
+    );
+    assert_matches!(
+        Callback::from_redirect("code=c&state=s1", "s1"),
+        Err(OAuthError::Callback(_))
+    );
+}

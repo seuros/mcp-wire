@@ -20,6 +20,17 @@ pub struct Callback {
     pub iss: Option<String>,
 }
 
+impl Callback {
+    /// Read the redirect the browser landed on, for when nothing listens at
+    /// the redirect URI and the user brings the address back by hand. Only
+    /// the query matters; `state` must be the one sent.
+    pub fn from_redirect(redirect: &str, state: &str) -> Result<Self, OAuthError> {
+        let url = url::Url::parse(redirect.trim())
+            .map_err(|error| OAuthError::Callback(format!("not a redirect URL: {error}")))?;
+        read_callback(url.query().unwrap_or_default(), state)
+    }
+}
+
 impl std::fmt::Debug for Callback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Callback")

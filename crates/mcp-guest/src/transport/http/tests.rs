@@ -114,6 +114,7 @@ async fn transport_posts_initialize_response() {
             open_sse_stream: false,
             reconnect_delay: Duration::from_millis(5),
             default_headers: Vec::new(),
+            authorizer: None,
         },
         client,
     );
@@ -208,6 +209,7 @@ async fn transport_reads_get_sse_notifications() {
             open_sse_stream: true,
             reconnect_delay: Duration::from_millis(5),
             default_headers: Vec::new(),
+            authorizer: None,
         },
         client,
     );
@@ -383,6 +385,7 @@ async fn transport_recovers_session_on_404_and_retries_request() {
             open_sse_stream: false,
             reconnect_delay: Duration::from_millis(5),
             default_headers: Vec::new(),
+            authorizer: None,
         },
         client,
     );
@@ -575,6 +578,7 @@ async fn transport_recovers_missing_session_without_double_executing_tool_call()
             open_sse_stream: false,
             reconnect_delay: Duration::from_millis(5),
             default_headers: Vec::new(),
+            authorizer: None,
         },
         client,
     );
@@ -670,6 +674,7 @@ async fn transport_applies_custom_headers_and_merges_accept() {
                 ("Content-Type".to_string(), "text/plain".to_string()),
                 (HEADER_SESSION_ID.to_string(), "ignored".to_string()),
             ],
+            authorizer: None,
         },
         client,
     );
@@ -679,6 +684,7 @@ async fn transport_applies_custom_headers_and_merges_accept() {
         .build_post_request(
             &JsonRpcMessage::Request(JsonRpcRequest::new(json!(1), "initialize", None)),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -706,7 +712,7 @@ async fn transport_applies_custom_headers_and_merges_accept() {
         data.last_event_id = Some("event-42".to_string());
     }
 
-    let get_request = transport.inner.build_get_request(None).await.unwrap();
+    let get_request = transport.inner.build_get_request(None, None).await.unwrap();
     assert_eq!(
         get_request.headers()["authorization"].to_str().unwrap(),
         "Bearer secret"
@@ -762,6 +768,7 @@ fn test_transport(open_sse_stream: bool, client: HttpClient) -> Arc<HttpTranspor
             open_sse_stream,
             reconnect_delay: Duration::from_millis(5),
             default_headers: Vec::new(),
+            authorizer: None,
         },
         client,
     )

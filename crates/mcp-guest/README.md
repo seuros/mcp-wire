@@ -28,6 +28,12 @@ the two backends independently, including a dependency-graph guard against
 compiling both providers. AWS-LC validation requires CMake; the default
 application QA path does not.
 
+Servers behind OAuth need the `oauth` feature (implies `http`). It speaks the
+MCP authorization flow (discovery, client registration, PKCE, a loopback
+redirect, refresh) and hands tokens to the transport through
+`HttpBuilder::authorizer`. Opening the browser and keeping the tokens are
+yours.
+
 ```toml
 mcp-guest = { version = "0.14.0", default-features = false, features = ["tls-aws-lc"] }
 ```

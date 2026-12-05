@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "http")]
+use crate::auth::Authorizer;
 use crate::error::GuestError;
 use crate::handler::ClientHandler;
 use crate::handler::NoopClientHandler;
@@ -59,6 +61,7 @@ pub fn http(endpoint: &str) -> HttpBuilder {
         open_sse_stream: true,
         reconnect_delay: Duration::from_millis(500),
         default_headers: Vec::new(),
+        authorizer: None,
         client_info: Implementation::new("mcp-guest", env!("CARGO_PKG_VERSION")),
         capabilities: ClientCapabilities::default(),
         handler: Arc::new(NoopClientHandler),
@@ -81,6 +84,7 @@ pub struct HttpBuilder {
     open_sse_stream: bool,
     reconnect_delay: Duration,
     default_headers: Vec<(String, String)>,
+    authorizer: Option<Arc<dyn Authorizer>>,
     client_info: Implementation,
     capabilities: ClientCapabilities,
     handler: Arc<dyn ClientHandler>,
@@ -270,6 +274,14 @@ impl HttpBuilder {
         self
     }
 
+    /// Ask `authorizer` for the `Authorization` header of every request, and
+    /// let it refresh credentials once when the server answers 401. Takes
+    /// precedence over [`Self::bearer_token`].
+    pub fn authorizer(mut self, authorizer: Arc<dyn Authorizer>) -> Self {
+        self.authorizer = Some(authorizer);
+        self
+    }
+
     pub fn enable_sse_stream(mut self, enabled: bool) -> Self {
         self.open_sse_stream = enabled;
         self
@@ -297,6 +309,7 @@ impl HttpBuilder {
             open_sse_stream: self.open_sse_stream,
             reconnect_delay: self.reconnect_delay,
             default_headers: std::mem::take(&mut self.default_headers),
+            authorizer: self.authorizer.take(),
         });
 
         connect_with_transport(transport, self.into_options()).await

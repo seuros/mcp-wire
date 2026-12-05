@@ -31,6 +31,9 @@ http = [
     "rama/tcp",
     "rama/dns",
 ]
+# OAuth 2.1 authorization for remote servers: discovery, client
+# registration, PKCE, loopback redirect, token refresh.
+oauth = ["http", "dep:sha2"]
 tls-ring = ["http", "rama/rustls", "rama/ring"]
 tls-aws-lc = ["http", "rama/rustls", "rama/aws-lc"]
 
@@ -41,6 +44,7 @@ mcp-wire.workspace = true
 rand = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
 state-machines = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "io-util", "process", "net"] }
 thiserror = { workspace = true }

@@ -15,7 +15,9 @@ use rama::http::StatusCode;
 use rama::http::body::util::BodyExt;
 use rama::http::client::EasyHttpWebClient;
 use rama::http::header::ACCEPT;
+use rama::http::header::AUTHORIZATION;
 use rama::http::header::CONTENT_TYPE;
+use rama::http::header::WWW_AUTHENTICATE;
 use rama::service::BoxService;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
@@ -23,6 +25,8 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use url::Url;
 
+use crate::auth::Authorizer;
+use crate::auth::Challenge;
 use crate::error::GuestError;
 use crate::protocol::InitializeResult;
 use serde::Deserialize;
@@ -39,7 +43,7 @@ const HEADER_SESSION_ID: &str = "Mcp-Session-Id";
 const HEADER_PROTOCOL_VERSION: &str = "Mcp-Protocol-Version";
 const HEADER_LAST_EVENT_ID: &str = "Last-Event-ID";
 
-type HttpClient = BoxService<Request, Response, OpaqueError>;
+pub(crate) type HttpClient = BoxService<Request, Response, OpaqueError>;
 
 #[derive(Debug, Default)]
 struct StreamCursor {
@@ -51,12 +55,25 @@ struct StreamCursor {
 mod lifecycle;
 use lifecycle::{HttpSessionEvent, HttpSseEvent, Lifecycle};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpClientConfig {
     pub endpoint: Url,
     pub open_sse_stream: bool,
     pub reconnect_delay: Duration,
     pub default_headers: Vec<(String, String)>,
+    pub authorizer: Option<Arc<dyn Authorizer>>,
+}
+
+impl std::fmt::Debug for HttpClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpClientConfig")
+            .field("endpoint", &self.endpoint)
+            .field("open_sse_stream", &self.open_sse_stream)
+            .field("reconnect_delay", &self.reconnect_delay)
+            .field("default_headers", &self.default_headers.len())
+            .field("authorizer", &self.authorizer.is_some())
+            .finish()
+    }
 }
 
 impl HttpClientConfig {
@@ -66,6 +83,7 @@ impl HttpClientConfig {
             open_sse_stream: true,
             reconnect_delay: Duration::from_millis(500),
             default_headers: Vec::new(),
+            authorizer: None,
         }
     }
 }
@@ -81,6 +99,7 @@ struct HttpTransportInner {
     reconnect_delay: Duration,
     recovery_lock: Mutex<()>,
     default_headers: Vec<(String, String)>,
+    authorizer: Option<Arc<dyn Authorizer>>,
     inbound_tx: mpsc::Sender<JsonRpcMessage>,
     inbound_rx: Mutex<mpsc::Receiver<JsonRpcMessage>>,
     lifecycle: std::sync::Mutex<Lifecycle>,
@@ -105,6 +124,7 @@ impl HttpTransport {
                 reconnect_delay: config.reconnect_delay,
                 recovery_lock: Mutex::new(()),
                 default_headers: config.default_headers,
+                authorizer: config.authorizer,
                 inbound_tx,
                 inbound_rx: Mutex::new(inbound_rx),
                 lifecycle: std::sync::Mutex::new(Lifecycle::new(config.reconnect_delay)),
@@ -203,17 +223,89 @@ impl HttpTransportInner {
         }
 
         let generation = self.session_generation.load(Ordering::Acquire);
-        let request = self.build_post_request(message, initialize_request).await?;
-        let response = self.client.serve(request).await.map_err(http_error)?;
+        let response = self.post(message, initialize_request).await?;
 
         self.handle_post_response(response, initialize_request, deliver_inbound, generation)
             .await
+    }
+
+    async fn post(
+        &self,
+        message: &JsonRpcMessage,
+        initialize_request: bool,
+    ) -> Result<Response, GuestError> {
+        let mut reauthorized = false;
+        loop {
+            let authorization = self.authorization().await?;
+            let request = self
+                .build_post_request(message, initialize_request, authorization.as_deref())
+                .await?;
+            let response = self.client.serve(request).await.map_err(http_error)?;
+            match self
+                .check_authorized(response, authorization.as_deref(), &mut reauthorized)
+                .await?
+            {
+                Some(response) => return Ok(response),
+                None => continue,
+            }
+        }
+    }
+
+    async fn get(&self, resume: Option<&str>) -> Result<Response, GuestError> {
+        let mut reauthorized = false;
+        loop {
+            let authorization = self.authorization().await?;
+            let request = self
+                .build_get_request(resume, authorization.as_deref())
+                .await?;
+            let response = self.client.serve(request).await.map_err(http_error)?;
+            match self
+                .check_authorized(response, authorization.as_deref(), &mut reauthorized)
+                .await?
+            {
+                Some(response) => return Ok(response),
+                None => continue,
+            }
+        }
+    }
+
+    async fn authorization(&self) -> Result<Option<String>, GuestError> {
+        match &self.authorizer {
+            Some(authorizer) => authorizer.authorization().await,
+            None => Ok(None),
+        }
+    }
+
+    /// Pass a response through unless it is a 401. A 401 gets one chance at
+    /// fresh credentials (`None`: replay the request); after that, or with
+    /// nothing to refresh, it is [`GuestError::Unauthorized`].
+    async fn check_authorized(
+        &self,
+        response: Response,
+        sent: Option<&str>,
+        reauthorized: &mut bool,
+    ) -> Result<Option<Response>, GuestError> {
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(Some(response));
+        }
+        let challenge = header_value(response.headers(), WWW_AUTHENTICATE)
+            .map(Challenge::parse)
+            .unwrap_or_default();
+        if !*reauthorized
+            && let Some(authorizer) = &self.authorizer
+            && authorizer.unauthorized(sent, &challenge).await?
+        {
+            *reauthorized = true;
+            return Ok(None);
+        }
+        Err(GuestError::Unauthorized(challenge))
     }
 
     async fn build_post_request(
         &self,
         message: &JsonRpcMessage,
         initialize_request: bool,
+        authorization: Option<&str>,
     ) -> Result<Request, GuestError> {
         let body = serde_json::to_vec(message)?;
         let mut builder = Request::builder()
@@ -235,6 +327,7 @@ impl HttpTransportInner {
         builder = self.apply_default_headers(
             builder,
             Some("application/json, text/event-stream"),
+            authorization,
             &[
                 CONTENT_TYPE.as_str(),
                 HEADER_SESSION_ID,
@@ -391,16 +484,16 @@ impl HttpTransportInner {
             }
 
             let generation = self.session_generation.load(Ordering::Acquire);
-            let request = match self.build_get_request(None).await {
-                Ok(request) => request,
-                Err(error) => {
+            let response = match self.get(None).await {
+                Ok(response) => response,
+                Err(
+                    error @ (GuestError::Unauthorized(_)
+                    | GuestError::Disconnected
+                    | GuestError::Protocol(_)),
+                ) => {
                     tracing::debug!(error = %error, "sse stream unavailable");
                     break;
                 }
-            };
-
-            let response = match self.client.serve(request).await {
-                Ok(response) => response,
                 Err(error) => {
                     tracing::warn!(error = %error, "sse connection failed");
                     if !self.wait_for_retry().await {
@@ -468,7 +561,11 @@ impl HttpTransportInner {
         }
     }
 
-    async fn build_get_request(&self, resume: Option<&str>) -> Result<Request, GuestError> {
+    async fn build_get_request(
+        &self,
+        resume: Option<&str>,
+        authorization: Option<&str>,
+    ) -> Result<Request, GuestError> {
         let lifecycle = self.lifecycle();
         let data = lifecycle.data().ok_or(GuestError::Disconnected)?;
         let session_id = data
@@ -492,6 +589,7 @@ impl HttpTransportInner {
         builder = self.apply_default_headers(
             builder,
             Some(MIME_TEXT_EVENT_STREAM),
+            authorization,
             &[
                 HEADER_SESSION_ID,
                 HEADER_PROTOCOL_VERSION,
@@ -570,9 +668,15 @@ impl HttpTransportInner {
             {
                 return None;
             }
-            let request = self.build_get_request(Some(last_event_id)).await.ok()?;
-            let response = match self.client.serve(request).await {
+            let response = match self.get(Some(last_event_id)).await {
                 Ok(response) => response,
+                Err(
+                    GuestError::Unauthorized(_)
+                    | GuestError::Disconnected
+                    | GuestError::Protocol(_),
+                ) => {
+                    return None;
+                }
                 Err(error) => {
                     tracing::warn!(error = %error, "post sse resume failed");
                     continue;
@@ -862,9 +966,11 @@ impl HttpTransportInner {
                 builder = builder.header(HEADER_PROTOCOL_VERSION, version);
             }
 
+            let authorization = self.authorization().await.ok().flatten();
             builder = self.apply_default_headers(
                 builder,
                 None,
+                authorization.as_deref(),
                 &[
                     HEADER_SESSION_ID,
                     HEADER_PROTOCOL_VERSION,
@@ -890,14 +996,20 @@ impl HttpTransportInner {
         &self,
         mut builder: rama::http::request::Builder,
         required_accept: Option<&str>,
+        authorization: Option<&str>,
         protected_headers: &[&str],
     ) -> rama::http::request::Builder {
         let mut custom_accept: Option<String> = None;
+
+        if let Some(authorization) = authorization {
+            builder = builder.header(AUTHORIZATION, authorization);
+        }
 
         for (name, value) in &self.default_headers {
             if protected_headers
                 .iter()
                 .any(|header| name.eq_ignore_ascii_case(header))
+                || (authorization.is_some() && name.eq_ignore_ascii_case(AUTHORIZATION.as_str()))
             {
                 continue;
             }
@@ -993,7 +1105,7 @@ fn http_error(error: impl std::error::Error + 'static) -> GuestError {
 
 /// A transport failure is reported by its root cause, not by every layer
 /// that forwarded it: `connection refused`, not a connector's call stack.
-fn describe_error(error: &(dyn std::error::Error + 'static)) -> String {
+pub(crate) fn describe_error(error: &(dyn std::error::Error + 'static)) -> String {
     let mut current = Some(error);
     while let Some(err) = current {
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
@@ -1080,3 +1192,6 @@ fn is_stale_session_rejection(status: StatusCode, body: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod auth_tests;

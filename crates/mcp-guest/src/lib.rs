@@ -1,13 +1,19 @@
 #![doc = include_str!("../README.md")]
 
+pub mod auth;
 pub mod connect;
 pub mod error;
 pub mod handler;
+#[cfg(feature = "oauth")]
+pub mod oauth;
 pub mod protocol;
 pub mod runtime;
 pub mod session;
 pub mod transport;
 
+#[cfg(feature = "http")]
+pub use auth::Authorizer;
+pub use auth::Challenge;
 #[cfg(feature = "http")]
 pub use connect::HttpBuilder;
 #[cfg(feature = "stdio")]

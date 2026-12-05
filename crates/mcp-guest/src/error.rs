@@ -49,6 +49,9 @@ pub enum GuestError {
 
     #[error("url parse error: {0}")]
     UrlParse(String),
+
+    #[error("unauthorized: {0}")]
+    Unauthorized(crate::auth::Challenge),
 }
 
 impl GuestError {
@@ -63,6 +66,7 @@ impl GuestError {
             Self::Protocol(message) => Self::Protocol(message.clone()),
             Self::Http(message) => Self::Http(message.clone()),
             Self::UrlParse(message) => Self::UrlParse(message.clone()),
+            Self::Unauthorized(challenge) => Self::Unauthorized(challenge.clone()),
             Self::UnsupportedProtocolVersion(version) => {
                 Self::UnsupportedProtocolVersion(version.clone())
             }
@@ -118,7 +122,8 @@ impl GuestError {
             | Self::InvalidParams(_)
             | Self::MethodNotSupported(_)
             | Self::Protocol(_)
-            | Self::UrlParse(_) => false,
+            | Self::UrlParse(_)
+            | Self::Unauthorized(_) => false,
         }
     }
 

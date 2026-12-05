@@ -1385,6 +1385,7 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
+ "sha2",
  "state-machines 0.35.0",
  "thiserror",
  "tokio",

@@ -36,6 +36,9 @@ pub struct AuthorizationServerMetadata {
     pub token_endpoint_auth_methods_supported: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub authorization_response_iss_parameter_supported: bool,
+    /// Accepts an HTTPS URL to a client metadata document as `client_id`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_id_metadata_document_supported: bool,
 }
 
 /// What a client needs to know before asking for authorization.
@@ -69,6 +72,12 @@ impl Discovery {
     /// exist if the server actually asks for authorization.
     pub const fn advertised(&self) -> bool {
         self.advertised
+    }
+
+    /// Whether the server takes a client metadata document URL as the
+    /// `client_id`, which needs no registration (MCP 2025-11-25).
+    pub fn supports_client_metadata_documents(&self) -> bool {
+        self.server.client_id_metadata_document_supported
     }
 
     /// Whether the server registers clients on request (RFC 7591).
@@ -253,5 +262,6 @@ fn default_endpoints(issuer: &Url) -> AuthorizationServerMetadata {
         code_challenge_methods_supported: vec!["S256".to_owned()],
         token_endpoint_auth_methods_supported: Vec::new(),
         authorization_response_iss_parameter_supported: false,
+        client_id_metadata_document_supported: false,
     }
 }

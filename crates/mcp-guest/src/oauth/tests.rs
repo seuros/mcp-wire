@@ -100,6 +100,7 @@ fn server_metadata() -> Value {
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "authorization_response_iss_parameter_supported": true,
+        "client_id_metadata_document_supported": true,
     })
 }
 
@@ -132,6 +133,7 @@ async fn discovers_through_path_inserted_metadata() {
     assert_eq!(discovery.server.issuer, ORIGIN);
     assert_eq!(discovery.scopes(), ["mcp"]);
     assert!(discovery.supports_registration());
+    assert!(discovery.supports_client_metadata_documents());
     assert!(discovery.advertised());
     let paths: Vec<_> = seen
         .lock()
@@ -195,6 +197,7 @@ async fn a_server_without_metadata_gets_the_legacy_endpoints() {
 
     assert!(discovery.resource_metadata.is_none());
     assert!(!discovery.advertised());
+    assert!(!discovery.supports_client_metadata_documents());
     assert_eq!(discovery.resource, ENDPOINT);
     assert_eq!(
         discovery.server.authorization_endpoint,

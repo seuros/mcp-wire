@@ -22,7 +22,9 @@ mod fetch;
 mod loopback;
 mod pkce;
 
+pub use authorizer::LockFuture;
 pub use authorizer::OAuthAuthorizer;
+pub use authorizer::StoreLock;
 pub use authorizer::TokenStore;
 pub use client::ClientCredentials;
 pub use client::ClientRegistration;

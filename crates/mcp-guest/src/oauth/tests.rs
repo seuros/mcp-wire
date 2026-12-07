@@ -58,6 +58,7 @@ fn server(routes: Routes) -> (Fetcher, Arc<Mutex<Vec<Seen>>>) {
                     .and_then(|value| value.to_str().ok())
                     .map(ToOwned::to_owned);
                 let body = req.into_body().collect().await.unwrap().to_bytes();
+                tokio::task::yield_now().await;
                 seen.lock().unwrap().push(Seen {
                     method,
                     path: path.clone(),
@@ -650,4 +651,53 @@ fn a_pasted_redirect_completes_like_the_listener() {
         Callback::from_redirect("code=c&state=s1", "s1"),
         Err(OAuthError::Callback(_))
     );
+}
+
+/// A store whose holders take turns, like the vault's file lock.
+#[derive(Clone, Default)]
+struct LockedStore(MemoryStore, Arc<tokio::sync::Mutex<()>>);
+
+impl TokenStore for LockedStore {
+    fn load(&self) -> Option<OAuthTokens> {
+        self.0.load()
+    }
+
+    fn save(&self, tokens: &OAuthTokens) {
+        self.0.save(tokens);
+    }
+
+    fn lock(&self) -> LockFuture<'_> {
+        Box::pin(async { Box::new(Arc::clone(&self.1).lock_owned().await) as StoreLock })
+    }
+}
+
+#[tokio::test]
+async fn holders_renewing_at_once_spend_the_refresh_token_once() {
+    let mut routes = spec_routes();
+    routes.insert(
+        "/oauth/token",
+        (
+            StatusCode::OK,
+            json!({"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600}),
+        ),
+    );
+    let (http, seen) = server(routes);
+    let client = discover_with(http, ENDPOINT, None)
+        .await
+        .unwrap()
+        .client(ClientCredentials::public("client-1"));
+    let store = LockedStore::default();
+    let first = OAuthAuthorizer::new(client.clone(), expired_tokens()).store(store.clone());
+    let second = OAuthAuthorizer::new(client, expired_tokens()).store(store.clone());
+
+    let (a, b) = tokio::join!(first.authorization(), second.authorization());
+    assert_eq!(a.unwrap().as_deref(), Some("Bearer access-2"));
+    assert_eq!(b.unwrap().as_deref(), Some("Bearer access-2"));
+    let refreshes = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|seen| seen.path == "/oauth/token")
+        .count();
+    assert_eq!(refreshes, 1);
 }

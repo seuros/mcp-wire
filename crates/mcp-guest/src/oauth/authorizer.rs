@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use rama::telemetry::tracing;
@@ -12,6 +14,12 @@ use crate::auth::Challenge;
 /// Refresh this long before the access token lapses.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
+/// Held while one holder renews; dropping it lets the next one in.
+pub type StoreLock = Box<dyn Send>;
+
+/// Resolves once the store is held.
+pub type LockFuture<'a> = Pin<Box<dyn Future<Output = StoreLock> + Send + 'a>>;
+
 /// Where tokens outlive one authorizer, shared with whoever else holds them.
 ///
 /// Servers rotate refresh tokens: once anyone refreshes, every other copy of
@@ -23,6 +31,14 @@ pub trait TokenStore: Send + Sync + 'static {
 
     /// Keep freshly refreshed tokens.
     fn save(&self, tokens: &OAuthTokens);
+
+    /// Keep other holders from renewing until this one has saved. Holders
+    /// in other processes need a lock that spans them, such as a file lock;
+    /// without one, two can refresh at once and the rotation leaves one of
+    /// them with a dead token.
+    fn lock(&self) -> LockFuture<'_> {
+        Box::pin(async { Box::new(()) as StoreLock })
+    }
 }
 
 /// Bearer tokens for the HTTP transport, refreshed as they expire.
@@ -56,6 +72,10 @@ impl OAuthAuthorizer {
     /// Fresh credentials in `tokens`, adopted from the store when someone
     /// else already refreshed, otherwise from the authorization server.
     async fn renew(&self, tokens: &mut OAuthTokens) -> bool {
+        let _held = match &self.store {
+            Some(store) => Some(store.lock().await),
+            None => None,
+        };
         if let Some(stored) = self.store.as_ref().and_then(|store| store.load())
             && stored.access_token != tokens.access_token
         {

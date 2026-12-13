@@ -50,12 +50,12 @@ tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "io-util
 thiserror = { workspace = true }
 # Minimal on purpose: every rama feature enabled here reaches every application
 # depending on this crate. Transports and TLS come in through the features above.
-rama = { version = "0.4", default-features = false, features = ["std"] }
+rama = { version = "0.5", default-features = false, features = ["std"] }
 tokio-stream = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
-mcp-host = { version = "0.25", default-features = false, features = ["stdio", "macros"] }
+mcp-host = { version = "0.30", default-features = false, features = ["stdio", "macros"] }
 
 [lints.clippy]
 expect_used = "deny"

@@ -10,7 +10,6 @@ use super::{
     StringFormat, StringSchema, UntitledSingleSelectEnumSchema,
 };
 use crate::protocol::types::{CreateElicitationRequest, CreateElicitationResult};
-use crate::protocol::version::ProtocolVersion;
 
 /// Validation errors for form-mode elicitation results.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -181,7 +180,7 @@ impl CreateElicitationRequest {
         Self::form(message, ElicitationSchema::confirm())
     }
 
-    /// Validate a client response, under `version`, against this request's form schema.
+    /// Validate a client response against this request's form schema.
     ///
     /// # Errors
     ///
@@ -190,13 +189,12 @@ impl CreateElicitationRequest {
     pub fn validate_result(
         &self,
         result: &CreateElicitationResult,
-        version: ProtocolVersion,
     ) -> Result<(), ElicitationValidationError> {
-        validate_elicitation_response(&self.requested_schema, result, version)
+        validate_elicitation_response(&self.requested_schema, result)
     }
 }
 
-/// Validate a client elicitation result, under `version`, against a serialized requested schema.
+/// Validate a client elicitation result against a serialized requested schema.
 ///
 /// # Errors
 ///
@@ -206,9 +204,8 @@ impl CreateElicitationRequest {
 pub fn validate_elicitation_response(
     requested_schema: &Value,
     result: &CreateElicitationResult,
-    version: ProtocolVersion,
 ) -> Result<(), ElicitationValidationError> {
-    parse_elicitation_schema(requested_schema)?.validate_result(result, version)
+    parse_elicitation_schema(requested_schema)?.validate_result(result)
 }
 
 /// Retain only the typed validation contract, not a duplicate wire JSON tree.
@@ -227,22 +224,17 @@ pub fn parse_elicitation_schema(
 }
 
 /// Check an undeclared field's value against `ElicitResult.content`: a
-/// string, number, or boolean (2025-06-18 schema.ts:1556), or since
-/// 2025-11-25 a string array (schema.ts:2485).
+/// string, number, boolean, or string array (schema.ts:2485).
 pub(super) fn validate_elicitation_content_value(
     field: &str,
     value: &Value,
-    version: ProtocolVersion,
 ) -> Result<(), ElicitationValidationError> {
-    if value.is_string() || value.is_number() || value.is_boolean() {
-        return Ok(());
-    }
-    if version < ProtocolVersion::V2025_11_25 {
-        return Err(invalid_field(field, "expected string, number, or boolean"));
-    }
-
-    if let Some(values) = value.as_array()
-        && values.iter().all(Value::is_string)
+    if value.is_string()
+        || value.is_number()
+        || value.is_boolean()
+        || value
+            .as_array()
+            .is_some_and(|values| values.iter().all(Value::is_string))
     {
         return Ok(());
     }

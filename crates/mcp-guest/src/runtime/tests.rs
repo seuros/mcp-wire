@@ -46,7 +46,7 @@ impl MessageTransport for MockTransport {
 }
 
 #[tokio::test]
-async fn handshake_accepts_previous_version_and_replies_to_ping() {
+async fn handshake_replies_to_ping() {
     let transport = MockTransport::new(vec![
         JsonRpcMessage::Request(JsonRpcRequest::new(
             serde_json::json!("ping-1"),
@@ -56,7 +56,7 @@ async fn handshake_accepts_previous_version_and_replies_to_ping() {
         JsonRpcMessage::Response(JsonRpcResponse::success(
             serde_json::json!(1),
             serde_json::to_value(InitializeResult {
-                protocol_version: "2025-06-18".to_string(),
+                protocol_version: "2025-11-25".to_string(),
                 capabilities: ServerCapabilities::default(),
                 server_info: Implementation::new("example-server", "1.0.0"),
                 instructions: None,
@@ -77,7 +77,7 @@ async fn handshake_accepts_previous_version_and_replies_to_ping() {
     .await
     .unwrap();
 
-    assert_eq!(info.protocol_version, "2025-06-18");
+    assert_eq!(info.protocol_version, "2025-11-25");
 
     let sent = transport.sent.lock().await;
     assert_eq!(sent.len(), 3);

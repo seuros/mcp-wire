@@ -4,12 +4,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    BooleanSchema, ElicitationValidationError, EnumSchema, IntegerSchema, LegacyTitledEnumSchema,
-    NumberSchema, ObjectTypeConst, PrimitiveSchema, StringSchema, UntitledSingleSelectEnumSchema,
+    BooleanSchema, ElicitationValidationError, EnumSchema, IntegerSchema, NumberSchema,
+    ObjectTypeConst, PrimitiveSchema, StringSchema, UntitledSingleSelectEnumSchema,
     decode::deserialize_properties, schema_title_description, validate_elicitation_content_value,
 };
 use crate::protocol::types::{CreateElicitationResult, ElicitationAction};
-use crate::protocol::version::{ProtocolVersion, UnsupportedByVersion};
 
 /// Type-safe elicitation schema for requesting structured user input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,41 +70,6 @@ impl ElicitationSchema {
         }
     }
 
-    /// This schema as `version` defines `requestedSchema`.
-    ///
-    /// 2025-11-25 takes it as built. 2025-06-18 (schema.ts 2025-06-18:1469-1536)
-    /// takes titled options as `enum` with `enumNames`, and none of the
-    /// members it lacks: `$schema`, the form's `title` and `description`,
-    /// `pattern`, and every `default` but a boolean's (:1524).
-    ///
-    /// # Errors
-    ///
-    /// [`UnsupportedByVersion`] naming the first multi-select property, which
-    /// 2025-06-18 has no form for.
-    pub fn for_version(
-        &self,
-        version: ProtocolVersion,
-    ) -> Result<Cow<'_, Self>, UnsupportedByVersion> {
-        if version >= ProtocolVersion::V2025_11_25 {
-            return Ok(Cow::Borrowed(self));
-        }
-        let properties = self
-            .properties
-            .iter()
-            .map(|(name, schema)| {
-                let schema = schema.to_2025_06_18().ok_or_else(|| UnsupportedByVersion {
-                    feature: format!("multi-select enum property {name:?}"),
-                    version,
-                })?;
-                Ok((name.clone(), schema))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Cow::Owned(Self {
-            required: self.required.clone(),
-            ..Self::new(properties)
-        }))
-    }
-
     /// Validate an accepted form response content object against this schema.
     ///
     /// # Errors
@@ -116,14 +80,10 @@ impl ElicitationSchema {
     ///   `required` that `content` lacks.
     /// - [`ElicitationValidationError::InvalidField`] for the first value that
     ///   does not match its field schema; undeclared fields must be a string,
-    ///   number, or boolean, or under 2025-11-25 a string array.
+    ///   number, boolean, or string array.
     /// - [`ElicitationValidationError::InvalidSchema`] when a string field's
     ///   `pattern` is not a valid regex.
-    pub fn validate_content(
-        &self,
-        content: &Value,
-        version: ProtocolVersion,
-    ) -> Result<(), ElicitationValidationError> {
+    pub fn validate_content(&self, content: &Value) -> Result<(), ElicitationValidationError> {
         let object = content
             .as_object()
             .ok_or(ElicitationValidationError::ContentNotObject)?;
@@ -142,14 +102,14 @@ impl ElicitationSchema {
             if let Some(schema) = self.properties.get(field) {
                 schema.validate_value(field, value)?;
             } else {
-                validate_elicitation_content_value(field, value, version)?;
+                validate_elicitation_content_value(field, value)?;
             }
         }
 
         Ok(())
     }
 
-    /// Validate a full elicitation result, from a client that negotiated `version`, against this schema.
+    /// Validate a full elicitation result against this schema.
     ///
     /// # Errors
     ///
@@ -161,7 +121,6 @@ impl ElicitationSchema {
     pub fn validate_result(
         &self,
         result: &CreateElicitationResult,
-        version: ProtocolVersion,
     ) -> Result<(), ElicitationValidationError> {
         match result.action {
             ElicitationAction::Accept => {
@@ -169,7 +128,7 @@ impl ElicitationSchema {
                     .content
                     .as_ref()
                     .ok_or(ElicitationValidationError::AcceptedWithoutContent)?;
-                self.validate_content(content, version)
+                self.validate_content(content)
             }
             ElicitationAction::Decline | ElicitationAction::Cancel => {
                 if result.content.is_some() {
@@ -179,57 +138,6 @@ impl ElicitationSchema {
                 }
             }
         }
-    }
-}
-
-impl PrimitiveSchema {
-    /// This property as 2025-06-18 defines it (schema.ts 2025-06-18:1485-1536);
-    /// `None` for a multi-select, which it cannot express.
-    fn to_2025_06_18(&self) -> Option<Self> {
-        Some(match self {
-            Self::String(schema) => Self::String(StringSchema {
-                pattern: None,
-                default: None,
-                ..schema.clone()
-            }),
-            Self::Number(schema) => Self::Number(NumberSchema {
-                default: None,
-                ..schema.clone()
-            }),
-            Self::Integer(schema) => Self::Integer(IntegerSchema {
-                default: None,
-                ..schema.clone()
-            }),
-            Self::Boolean(schema) => Self::Boolean(schema.clone()),
-            Self::Enum(EnumSchema::UntitledSingleSelect(schema)) => Self::Enum(
-                EnumSchema::UntitledSingleSelect(UntitledSingleSelectEnumSchema {
-                    default: None,
-                    ..schema.clone()
-                }),
-            ),
-            Self::Enum(EnumSchema::Legacy(schema)) => {
-                Self::Enum(EnumSchema::Legacy(LegacyTitledEnumSchema {
-                    default: None,
-                    ..schema.clone()
-                }))
-            }
-            // `oneOf` options as the parallel `enum` and `enumNames` (:1534-1535).
-            Self::Enum(EnumSchema::TitledSingleSelect(schema)) => {
-                Self::Enum(EnumSchema::Legacy(LegacyTitledEnumSchema {
-                    title: schema.title.clone(),
-                    description: schema.description.clone(),
-                    ..LegacyTitledEnumSchema::from_pairs(
-                        schema
-                            .one_of
-                            .iter()
-                            .map(|option| (option.const_value.as_str(), option.title.as_str())),
-                    )
-                }))
-            }
-            Self::Enum(EnumSchema::TitledMultiSelect(_) | EnumSchema::UntitledMultiSelect(_)) => {
-                return None;
-            }
-        })
     }
 }
 

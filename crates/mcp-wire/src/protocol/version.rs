@@ -3,8 +3,6 @@
 //! MCP supports multiple protocol versions. This module handles version negotiation
 //! between client and server.
 
-use thiserror::Error;
-
 /// Latest supported MCP protocol version
 pub const LATEST_PROTOCOL_VERSION: &str = ProtocolVersion::LATEST.as_str();
 
@@ -87,10 +85,7 @@ pub const JSON_RPC_VERSION: &str = "2.0";
 /// All supported protocol versions in order of preference
 ///
 /// Order matters: first match wins during negotiation
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
-    ProtocolVersion::ALL[0].as_str(),
-    ProtocolVersion::ALL[1].as_str(),
-];
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[ProtocolVersion::ALL[0].as_str()];
 
 /// Default minimum client versions
 ///
@@ -101,15 +96,13 @@ pub const DEFAULT_MIN_CLIENT_VERSIONS: &[(&str, &str)] =
 /// A protocol version this server speaks; a later revision compares greater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProtocolVersion {
-    /// MCP 2025-06-18
-    V2025_06_18,
     /// MCP 2025-11-25
     V2025_11_25,
 }
 
 impl ProtocolVersion {
     /// Every version, newest (preferred) first.
-    pub const ALL: [Self; 2] = [Self::V2025_11_25, Self::V2025_06_18];
+    pub const ALL: [Self; 1] = [Self::V2025_11_25];
 
     /// The version the server prefers.
     pub const LATEST: Self = Self::ALL[0];
@@ -124,7 +117,6 @@ impl ProtocolVersion {
     /// The `protocolVersion` string.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::V2025_06_18 => "2025-06-18",
             Self::V2025_11_25 => "2025-11-25",
         }
     }
@@ -134,16 +126,6 @@ impl std::fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
-}
-
-/// Something a session's protocol version does not define, so its client is never sent it.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{feature} is not defined in protocol version {version}")]
-pub struct UnsupportedByVersion {
-    /// What was refused, such as `URL-mode elicitation`.
-    pub feature: String,
-    /// The session's protocol version.
-    pub version: ProtocolVersion,
 }
 
 /// Check if a protocol version is supported

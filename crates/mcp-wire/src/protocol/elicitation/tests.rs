@@ -4,10 +4,7 @@ use serde_json::{Value, json};
 use crate::protocol::types::{
     CreateElicitationRequest, CreateElicitationResult, ElicitationAction,
 };
-use crate::protocol::version::ProtocolVersion::{V2025_06_18, V2025_11_25};
-use crate::protocol::version::UnsupportedByVersion;
 use std::assert_matches;
-use std::borrow::Cow;
 
 #[test]
 fn test_untitled_single_select_serialization() {
@@ -189,7 +186,7 @@ const DECODED: &[(&str, &str, Option<&str>)] = &[
         r##"{"type": "array", "title": "Color Selection", "description": "Choose your favorite colors", "minItems": 1, "maxItems": 2, "items": {"anyOf": [{"const": "#FF0000", "title": "Red"}, {"const": "#00FF00", "title": "Green"}, {"const": "#0000FF", "title": "Blue"}]}, "default": ["#FF0000", "#00FF00"]}"##,
         None,
     ),
-    // 2025-06-18 client/elicitation.mdx: EnumSchema with enumNames; `default` only on booleans
+    // LegacyTitledEnumSchema: `enum` with the parallel `enumNames`
     (
         "Legacy",
         r#"{"type": "string", "title": "Display Name", "description": "Description text", "enum": ["option1", "option2", "option3"], "enumNames": ["Option 1", "Option 2", "Option 3"]}"#,
@@ -271,152 +268,22 @@ fn property_schemas_decode_by_type_then_most_specific_member() {
     assert_eq!(serde_json::to_value(&schema).unwrap(), requested);
 }
 
-/// (property document, its 2025-06-18 rendering; `None` = refused): every
-/// variant, from the 2025-11-25 client/elicitation.mdx examples.
-const RENDERED_2025_06_18: &[(&str, Option<&str>)] = &[
-    // StringSchema: no `pattern` or `default` (2025-06-18 schema.ts:1491-1498)
-    (
-        r#"{"type": "string", "title": "Display Name", "description": "Description text", "minLength": 3, "maxLength": 50, "pattern": "^[A-Za-z]+$", "format": "email", "default": "user@example.com"}"#,
-        Some(
-            r#"{"type": "string", "title": "Display Name", "description": "Description text", "minLength": 3, "maxLength": 50, "format": "email"}"#,
-        ),
-    ),
-    // ...and the same formats (:1497)
-    (
-        r#"{"type": "string", "format": "uri"}"#,
-        Some(r#"{"type": "string", "format": "uri"}"#),
-    ),
-    (
-        r#"{"type": "string", "format": "date"}"#,
-        Some(r#"{"type": "string", "format": "date"}"#),
-    ),
-    (
-        r#"{"type": "string", "format": "date-time"}"#,
-        Some(r#"{"type": "string", "format": "date-time"}"#),
-    ),
-    // NumberSchema: no `default` (:1503-1515)
-    (
-        r#"{"type": "number", "title": "Display Name", "description": "Description text", "minimum": 0, "maximum": 100, "default": 50}"#,
-        Some(
-            r#"{"type": "number", "title": "Display Name", "description": "Description text", "minimum": 0, "maximum": 100}"#,
-        ),
-    ),
-    (
-        r#"{"type": "integer", "minimum": 0, "maximum": 100, "default": 50}"#,
-        Some(r#"{"type": "integer", "minimum": 0, "maximum": 100}"#),
-    ),
-    // BooleanSchema keeps its `default` (:1524)
-    (
-        r#"{"type": "boolean", "title": "Display Name", "description": "Description text", "default": false}"#,
-        Some(
-            r#"{"type": "boolean", "title": "Display Name", "description": "Description text", "default": false}"#,
-        ),
-    ),
-    // EnumSchema: `enum`, titles as `enumNames`, no `default` (:1530-1536)
-    (
-        r#"{"type": "string", "title": "Color Selection", "description": "Choose your favorite color", "enum": ["Red", "Green", "Blue"], "default": "Red"}"#,
-        Some(
-            r#"{"type": "string", "title": "Color Selection", "description": "Choose your favorite color", "enum": ["Red", "Green", "Blue"]}"#,
-        ),
-    ),
-    (
-        r##"{"type": "string", "title": "Color Selection", "description": "Choose your favorite color", "oneOf": [{"const": "#FF0000", "title": "Red"}, {"const": "#00FF00", "title": "Green"}, {"const": "#0000FF", "title": "Blue"}], "default": "#FF0000"}"##,
-        Some(
-            r##"{"type": "string", "title": "Color Selection", "description": "Choose your favorite color", "enum": ["#FF0000", "#00FF00", "#0000FF"], "enumNames": ["Red", "Green", "Blue"]}"##,
-        ),
-    ),
-    (
-        r#"{"type": "string", "enum": ["a", "b"], "enumNames": ["A", "B"], "default": "a"}"#,
-        Some(r#"{"type": "string", "enum": ["a", "b"], "enumNames": ["A", "B"]}"#),
-    ),
-    // no multi-select (:1485-1486)
-    (
-        r#"{"type": "array", "minItems": 1, "items": {"type": "string", "enum": ["Red", "Green"]}, "default": ["Red"]}"#,
-        None,
-    ),
-    (
-        r##"{"type": "array", "items": {"anyOf": [{"const": "#FF0000", "title": "Red"}]}}"##,
-        None,
-    ),
-];
-
 #[test]
-fn property_schemas_render_per_version() {
-    let form = |property: &str| {
-        let property: Value = serde_json::from_str(property).unwrap();
-        json!({"type": "object", "properties": {"field": property}})
-    };
-    for (document, expected) in RENDERED_2025_06_18 {
-        let schema = parse_elicitation_schema(&form(document)).unwrap();
-        // 2025-11-25 takes the schema itself, so its bytes are unchanged.
-        assert_matches!(
-            schema.for_version(V2025_11_25),
-            Ok(Cow::Borrowed(latest)) if std::ptr::eq(latest, &raw const schema),
-            "{document}"
-        );
-        let rendered = schema
-            .for_version(V2025_06_18)
-            .map(|rendered| serde_json::to_value(&*rendered).unwrap());
-        let refused = UnsupportedByVersion {
-            feature: r#"multi-select enum property "field""#.into(),
-            version: V2025_06_18,
-        };
-        assert_eq!(rendered, expected.map(form).ok_or(refused), "{document}");
-    }
-
-    // The form keeps `type`, `properties` and `required` (2025-06-18 schema.ts:1469-1475).
-    let schema = ElicitationSchema::builder()
-        .schema_uri("https://json-schema.org/draft/2020-12/schema")
-        .title("Order")
-        .description("Your order")
-        .required_enum_titled("size", [("s", "Small"), ("l", "Large")])
-        .build()
-        .unwrap();
-    assert_eq!(
-        serde_json::to_value(&*schema.for_version(V2025_06_18).unwrap()).unwrap(),
-        json!({
-            "type": "object",
-            "properties": {
-                "size": {"type": "string", "enum": ["s", "l"], "enumNames": ["Small", "Large"]}
-            },
-            "required": ["size"]
-        })
-    );
-    let refused = ElicitationSchema::builder()
-        .required_multi_enum("tags", ["a"])
-        .build()
-        .unwrap()
-        .for_version(V2025_06_18)
-        .unwrap_err();
-    assert_eq!(
-        refused.to_string(),
-        r#"multi-select enum property "tags" is not defined in protocol version 2025-06-18"#
-    );
-}
-
-#[test]
-fn content_values_follow_the_negotiated_version() {
-    // (undeclared field value, accepted under 2025-11-25, under 2025-06-18):
-    // a string array is 2025-11-25 only (schema.ts:2485; 2025-06-18:1556).
+fn undeclared_content_values_are_primitives_or_string_arrays() {
+    // (undeclared field value, accepted), per schema.ts:2485.
     let cases = [
-        (json!("text"), true, true),
-        (json!(1.5), true, true),
-        (json!(false), true, true),
-        (json!(["a"]), true, false),
-        (json!([1]), false, false),
-        (json!(null), false, false),
-        (json!({}), false, false),
+        (json!("text"), true),
+        (json!(1.5), true),
+        (json!(false), true),
+        (json!(["a"]), true),
+        (json!([1]), false),
+        (json!(null), false),
+        (json!({}), false),
     ];
     let schema = ElicitationSchema::new(std::collections::BTreeMap::new());
-    for (value, latest, earlier) in cases {
-        for (version, accepted) in [(V2025_11_25, latest), (V2025_06_18, earlier)] {
-            let result = schema.validate_content(&json!({ "extra": value }), version);
-            assert_eq!(
-                result.is_ok(),
-                accepted,
-                "{value} under {version}: {result:?}"
-            );
-        }
+    for (value, accepted) in cases {
+        let result = schema.validate_content(&json!({ "extra": value }));
+        assert_eq!(result.is_ok(), accepted, "{value}: {result:?}");
     }
 }
 
@@ -593,7 +460,7 @@ fn test_confirm_request_builder_validates_response() {
         content: Some(json!({ "confirmed": true })),
     };
 
-    request.validate_result(&result, V2025_11_25).unwrap();
+    request.validate_result(&result).unwrap();
 }
 
 #[test]
@@ -608,7 +475,7 @@ fn test_elicitation_result_validation_rejects_missing_required_field() {
     };
 
     assert_matches!(
-        schema.validate_result(&result, V2025_11_25),
+        schema.validate_result(&result),
         Err(ElicitationValidationError::MissingRequired { field }) if field == "email"
     );
 }
@@ -645,7 +512,7 @@ fn test_elicitation_result_validation_rejects_invalid_values() {
             content: Some(content),
         };
         assert_matches!(
-            schema.validate_result(&result, V2025_11_25),
+            schema.validate_result(&result),
             Err(ElicitationValidationError::InvalidField { .. })
         );
     }
@@ -665,44 +532,35 @@ fn test_elicitation_result_validation_checks_formats_and_actions() {
         .unwrap();
 
     schema
-        .validate_result(
-            &CreateElicitationResult {
-                action: ElicitationAction::Accept,
-                content: Some(json!({
-                    "email": "ada@example.com",
-                    "site": "https://example.com",
-                    "birthday": "1815-12-10",
-                    "created": "2026-05-09T12:00:00Z"
-                })),
-            },
-            V2025_11_25,
-        )
+        .validate_result(&CreateElicitationResult {
+            action: ElicitationAction::Accept,
+            content: Some(json!({
+                "email": "ada@example.com",
+                "site": "https://example.com",
+                "birthday": "1815-12-10",
+                "created": "2026-05-09T12:00:00Z"
+            })),
+        })
         .unwrap();
 
     assert_matches!(
-        schema.validate_result(
-            &CreateElicitationResult {
-                action: ElicitationAction::Accept,
-                content: Some(json!({
-                    "email": "not-an-email",
-                    "site": "https://example.com",
-                    "birthday": "1815-12-10",
-                    "created": "2026-05-09T12:00:00Z"
-                })),
-            },
-            V2025_11_25
-        ),
+        schema.validate_result(&CreateElicitationResult {
+            action: ElicitationAction::Accept,
+            content: Some(json!({
+                "email": "not-an-email",
+                "site": "https://example.com",
+                "birthday": "1815-12-10",
+                "created": "2026-05-09T12:00:00Z"
+            })),
+        }),
         Err(ElicitationValidationError::InvalidField { .. })
     );
 
     assert_matches!(
-        schema.validate_result(
-            &CreateElicitationResult {
-                action: ElicitationAction::Decline,
-                content: Some(json!({ "email": "ada@example.com" })),
-            },
-            V2025_11_25
-        ),
+        schema.validate_result(&CreateElicitationResult {
+            action: ElicitationAction::Decline,
+            content: Some(json!({ "email": "ada@example.com" })),
+        }),
         Err(ElicitationValidationError::NonAcceptWithContent)
     );
 }
@@ -796,7 +654,7 @@ fn property_values_follow_spec_types_bounds_formats_and_options() {
         .unwrap();
         for (values, valid) in [(accepted, true), (rejected, false)] {
             for value in serde_json::from_str::<Vec<Value>>(values).unwrap() {
-                let result = schema.validate_content(&json!({ "field": value }), V2025_11_25);
+                let result = schema.validate_content(&json!({ "field": value }));
                 assert_eq!(result.is_ok(), valid, "{property} with {value}: {result:?}");
             }
         }

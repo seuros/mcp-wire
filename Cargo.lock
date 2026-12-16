@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-guest"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "base64",
  "chrono-machines",
@@ -1406,9 +1406,9 @@ dependencies = [
 
 [[package]]
 name = "mcp-host"
-version = "0.33.0"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84210f16acbec403efaed79b1d5fc8fde521cb1eea41d0a0d275b98aa18cb2b9"
+checksum = "c08f9330674284ac1d6dea5434b643707b5f4bc734c01c9b0f60034609ec24e8"
 dependencies = [
  "arc-swap",
  "base64",

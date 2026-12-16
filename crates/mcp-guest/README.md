@@ -10,7 +10,7 @@ Requires Rust 1.99 or newer.
 
 ```toml
 [dependencies]
-mcp-guest = "0.17.0"
+mcp-guest = "0.34"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -35,7 +35,7 @@ redirect, refresh) and hands tokens to the transport through
 yours.
 
 ```toml
-mcp-guest = { version = "0.14.0", default-features = false, features = ["tls-aws-lc"] }
+mcp-guest = { version = "0.34", default-features = false, features = ["tls-aws-lc"] }
 ```
 
 ```rust,no_run

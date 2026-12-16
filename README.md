@@ -11,7 +11,7 @@ Servers come from [`mcp-host`](https://crates.io/crates/mcp-host), which re-expo
 
 ```toml
 [dependencies]
-mcp-guest = "0.17"
+mcp-guest = "0.34"
 ```
 
 ## TLS

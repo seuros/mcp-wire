@@ -1421,12 +1421,12 @@ dependencies = [
 
 [[package]]
 name = "mcp-guest"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "base64",
  "chrono-machines",
  "mcp-host",
- "mcp-wire 0.2.0",
+ "mcp-wire",
  "rama",
  "rand",
  "serde",
@@ -1441,9 +1441,9 @@ dependencies = [
 
 [[package]]
 name = "mcp-host"
-version = "0.30.0"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de31e56427d07367dfec5ad5a2876c2b8ed31a2204a00e568e8c3d2944e17379"
+checksum = "6d12805d67295a0951e9613a7038fd59d7cd81035b06125b501e22678c3579d2"
 dependencies = [
  "arc-swap",
  "base64",
@@ -1457,7 +1457,7 @@ dependencies = [
  "ignore",
  "jiff 0.2.46",
  "mcp-host-macros",
- "mcp-wire 0.1.0",
+ "mcp-wire",
  "parking_lot 0.13.0",
  "rama",
  "rand",
@@ -1484,22 +1484,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "mcp-wire"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "998ae7830ef6d65c51adc4e627d8789c47c26e968657acf2047801bf6f69a0a1"
-dependencies = [
- "fluent-uri",
- "jiff 0.2.46",
- "regex",
- "serde",
- "serde_json",
- "strum",
- "thiserror",
- "tracing",
 ]
 
 [[package]]

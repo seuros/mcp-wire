@@ -1,6 +1,6 @@
 [package]
 name = "mcp-guest"
-version = "0.30.0"
+version = "0.31.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -55,7 +55,7 @@ tokio-stream = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
-mcp-host = { version = "0.30", default-features = false, features = ["stdio", "macros"] }
+mcp-host = { version = "0.31", default-features = false, features = ["stdio", "macros"] }
 
 [lints.clippy]
 expect_used = "deny"

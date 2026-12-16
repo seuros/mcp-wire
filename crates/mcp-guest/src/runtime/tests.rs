@@ -46,6 +46,36 @@ impl MessageTransport for MockTransport {
 }
 
 #[tokio::test]
+async fn handshake_rejects_a_stateless_version() {
+    let transport = MockTransport::new(vec![JsonRpcMessage::Response(JsonRpcResponse::success(
+        serde_json::json!(1),
+        serde_json::to_value(InitializeResult {
+            protocol_version: "2026-07-28".to_string(),
+            capabilities: ServerCapabilities::default(),
+            server_info: Implementation::new("example-server", "1.0.0"),
+            instructions: None,
+        })
+        .unwrap(),
+    ))]);
+
+    let refused = perform_handshake(
+        Arc::clone(&transport) as Arc<dyn MessageTransport>,
+        &ConnectionOptions {
+            client_info: Implementation::new("test-client", "1.0.0"),
+            capabilities: ClientCapabilities::default(),
+            handler: Arc::new(NoopClientHandler),
+            default_timeout: Duration::from_secs(30),
+        },
+    )
+    .await;
+
+    std::assert_matches!(
+        refused,
+        Err(GuestError::VersionMismatch { server, .. }) if server == "2026-07-28"
+    );
+}
+
+#[tokio::test]
 async fn handshake_replies_to_ping() {
     let transport = MockTransport::new(vec![
         JsonRpcMessage::Request(JsonRpcRequest::new(

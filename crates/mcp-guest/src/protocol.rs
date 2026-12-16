@@ -26,10 +26,18 @@ pub use mcp_wire::protocol::types::TaskSupport;
 pub use mcp_wire::protocol::types::ToolAnnotations;
 pub use mcp_wire::protocol::types::ToolExecution;
 pub use mcp_wire::protocol::version::JSON_RPC_VERSION;
-pub use mcp_wire::protocol::version::LATEST_PROTOCOL_VERSION;
 pub use mcp_wire::protocol::version::ProtocolVersion;
-pub use mcp_wire::protocol::version::SUPPORTED_PROTOCOL_VERSIONS;
-pub use mcp_wire::protocol::version::is_supported_protocol_version;
+
+/// The protocol version this client asks for in `initialize`.
+pub const LATEST_PROTOCOL_VERSION: &str = ProtocolVersion::LATEST_HANDSHAKE.as_str();
+
+/// The protocol versions this client speaks.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[LATEST_PROTOCOL_VERSION];
+
+/// Whether this client speaks `version`; stateless versions have no `initialize`.
+pub fn is_supported_protocol_version(version: &str) -> bool {
+    ProtocolVersion::parse(version).is_some_and(|version| !version.is_stateless())
+}
 
 /// JSON-RPC error code a server returns when it refuses the protocol version
 /// the client asked for.
@@ -307,8 +315,8 @@ pub struct ProgressNotificationParams {
     pub message: Option<String>,
 }
 
-pub fn latest_supported_protocol_version() -> &'static str {
-    ProtocolVersion::LATEST.as_str()
+pub const fn latest_supported_protocol_version() -> &'static str {
+    LATEST_PROTOCOL_VERSION
 }
 
 #[cfg(test)]

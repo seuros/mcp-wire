@@ -6,6 +6,9 @@ use serde::ser::{Error as _, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::protocol::capabilities::ClientCapabilities;
+use crate::protocol::version::SUPPORTED_PROTOCOL_VERSIONS;
+
 const VERSION_ERROR: &str = "JSON-RPC version must be exactly \"2.0\"";
 
 macro_rules! jsonrpc_error_constructors {
@@ -687,8 +690,14 @@ impl ErrorCode {
     pub const SERVER_ERROR: i32 = -32000;
     /// Unauthorized request (-32001)
     pub const UNAUTHORIZED: i32 = -32001;
-    /// Resource not found (-32002)
+    /// Resource not found (-32002), 2025-11-25 only
     pub const RESOURCE_NOT_FOUND: i32 = -32002;
+    /// HTTP headers disagree with the request body (-32020)
+    pub const HEADER_MISMATCH: i32 = -32020;
+    /// The request needs a capability the client did not declare (-32021)
+    pub const MISSING_REQUIRED_CLIENT_CAPABILITY: i32 = -32021;
+    /// The request's protocol version is not served (-32022)
+    pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 }
 
 impl JsonRpcError {
@@ -746,5 +755,28 @@ impl JsonRpcError {
         invalid_params => INVALID_PARAMS;
         /// Internal error (-32603)
         internal_error => INTERNAL_ERROR;
+        /// Header mismatch (-32020)
+        header_mismatch => HEADER_MISMATCH;
+    }
+
+    /// Unsupported protocol version (-32022), naming the versions served.
+    pub fn unsupported_protocol_version(requested: &str) -> Self {
+        Self::new_with_data(
+            ErrorCode::UNSUPPORTED_PROTOCOL_VERSION,
+            format!("Unsupported protocol version: {requested}"),
+            serde_json::json!({
+                "supported": SUPPORTED_PROTOCOL_VERSIONS,
+                "requested": requested,
+            }),
+        )
+    }
+
+    /// Missing required client capability (-32021), naming what the request needs.
+    pub fn missing_client_capability(required: &ClientCapabilities) -> Self {
+        Self::new_with_data(
+            ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY,
+            "Missing required client capability",
+            serde_json::json!({ "requiredCapabilities": required }),
+        )
     }
 }

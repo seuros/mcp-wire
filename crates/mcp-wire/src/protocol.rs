@@ -21,6 +21,8 @@ pub mod apps;
 pub mod capabilities;
 pub mod elicitation;
 pub mod errors;
+pub mod headers;
+pub mod meta;
 pub mod methods;
 pub mod types;
 pub mod version;

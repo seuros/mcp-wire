@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 use super::apps;
-use super::types::Implementation;
+use super::types::{Implementation, TASKS_EXTENSION_ID};
 
 /// Server capabilities
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -48,6 +48,11 @@ pub struct ServerCapabilities {
 }
 
 impl ServerCapabilities {
+    /// Whether the server offers the tasks extension.
+    pub fn supports_tasks_extension(&self) -> bool {
+        declares_tasks_extension(self.extensions.as_ref())
+    }
+
     /// Whether the server supports task-augmented `tools/call`.
     pub fn supports_task_tool_calls(&self) -> bool {
         self.tasks
@@ -86,6 +91,15 @@ pub struct ClientCapabilities {
     /// Supported MCP extensions, keyed by extension identifier
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<HashMap<String, Value>>,
+}
+
+fn declares_tasks_extension(extensions: Option<&HashMap<String, Value>>) -> bool {
+    extensions.is_some_and(|extensions| extensions.contains_key(TASKS_EXTENSION_ID))
+}
+
+/// An `extensions` map declaring the tasks extension, which has no settings.
+pub fn tasks_extension() -> HashMap<String, Value> {
+    HashMap::from([(TASKS_EXTENSION_ID.to_owned(), serde_json::json!({}))])
 }
 
 /// Logging capability
@@ -244,6 +258,19 @@ impl ClientCapabilities {
         self.elicitation
             .as_ref()
             .is_some_and(ElicitationCapability::supports_url)
+    }
+
+    /// Whether the client handles a task in place of a result (tasks extension).
+    pub fn supports_tasks_extension(&self) -> bool {
+        declares_tasks_extension(self.extensions.as_ref())
+    }
+
+    /// The capabilities of a client declaring only the tasks extension.
+    pub fn tasks_extension() -> Self {
+        Self {
+            extensions: Some(tasks_extension()),
+            ..Self::default()
+        }
     }
 
     /// Settings object the client advertised for an extension.

@@ -1,8 +1,11 @@
 use super::*;
 
 #[test]
-fn test_latest_supported_protocol_version() {
+fn the_client_speaks_handshake_versions_only() {
     assert_eq!(latest_supported_protocol_version(), "2025-11-25");
+    assert_eq!(SUPPORTED_PROTOCOL_VERSIONS, ["2025-11-25"]);
+    assert!(is_supported_protocol_version("2025-11-25"));
+    assert!(!is_supported_protocol_version("2026-07-28"));
 }
 
 #[test]

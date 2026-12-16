@@ -567,3 +567,82 @@ fn test_error_code_constants() {
     assert_eq!(ErrorCode::UNAUTHORIZED, -32001);
     assert_eq!(ErrorCode::RESOURCE_NOT_FOUND, -32002);
 }
+
+#[test]
+fn stateless_errors_carry_their_data() {
+    let version = JsonRpcError::unsupported_protocol_version("2099-01-01");
+    assert_eq!(version.code, -32022);
+    assert_eq!(
+        version.data,
+        Some(serde_json::json!({
+            "supported": ["2026-07-28", "2025-11-25"],
+            "requested": "2099-01-01",
+        }))
+    );
+
+    let required: crate::protocol::capabilities::ClientCapabilities =
+        serde_json::from_value(serde_json::json!({ "elicitation": { "form": {} } })).unwrap();
+    let capability = JsonRpcError::missing_client_capability(&required);
+    assert_eq!(capability.code, -32021);
+    assert_eq!(
+        capability.data,
+        Some(serde_json::json!({
+            "requiredCapabilities": { "elicitation": { "form": {} } }
+        }))
+    );
+    assert_eq!(JsonRpcError::header_mismatch("x").code, -32020);
+}
+
+#[test]
+fn a_detailed_task_inlines_its_outcome_in_the_extension_shape() {
+    let task = |status| Task {
+        task_id: "t-1".into(),
+        status,
+        status_message: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        last_updated_at: "2026-01-01T00:00:01Z".into(),
+        ttl: Some(60_000),
+        poll_interval: Some(5_000),
+    };
+    assert_eq!(
+        task(TaskStatus::Working).into_detailed_value(None),
+        serde_json::json!({
+            "taskId": "t-1",
+            "status": "working",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "lastUpdatedAt": "2026-01-01T00:00:01Z",
+            "ttlMs": 60_000,
+            "pollIntervalMs": 5_000,
+        })
+    );
+    // A tool error is a result: the task completed.
+    let tool_error = Ok(serde_json::json!({ "content": [], "isError": true }));
+    let completed = task(TaskStatus::Failed).into_detailed_value(Some(&tool_error));
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["result"]["isError"], true);
+
+    let failure = Err(JsonRpcError::internal_error("boom"));
+    let failed = task(TaskStatus::Failed).into_detailed_value(Some(&failure));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(
+        failed["error"],
+        serde_json::json!({ "code": -32603, "message": "boom" })
+    );
+}
+
+#[test]
+fn the_tasks_extension_is_declared_in_extensions() {
+    use crate::protocol::capabilities::{ClientCapabilities, ServerCapabilities, tasks_extension};
+    let client = ClientCapabilities::tasks_extension();
+    assert!(client.supports_tasks_extension());
+    assert!(!ClientCapabilities::default().supports_tasks_extension());
+    assert_eq!(
+        serde_json::json!(client),
+        serde_json::json!({ "extensions": { "io.modelcontextprotocol/tasks": {} } })
+    );
+    let server = ServerCapabilities {
+        extensions: Some(tasks_extension()),
+        ..Default::default()
+    };
+    assert!(server.supports_tasks_extension());
+}

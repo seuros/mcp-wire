@@ -111,6 +111,22 @@ pub enum McpMethod {
     #[serde(rename = "notifications/elicitation/complete")]
     NotificationsElicitationComplete,
 
+    /// Ask a stateless server for its versions and capabilities.
+    #[serde(rename = "server/discover")]
+    ServerDiscover,
+    /// Open a stream of opted-in notifications.
+    #[serde(rename = "subscriptions/listen")]
+    SubscriptionsListen,
+    /// Answer the input a task is waiting for.
+    #[serde(rename = "tasks/update")]
+    TasksUpdate,
+    /// Subscription stream acknowledged notification.
+    #[serde(rename = "notifications/subscriptions/acknowledged")]
+    NotificationsSubscriptionsAcknowledged,
+    /// Task changed notification of the tasks extension.
+    #[serde(rename = "notifications/tasks")]
+    NotificationsTasks,
+
     /// Custom or unknown method name.
     #[serde(untagged)]
     Custom(String),
@@ -162,6 +178,13 @@ impl fmt::Display for McpMethod {
             Self::NotificationsElicitationComplete => {
                 write!(f, "notifications/elicitation/complete")
             }
+            Self::ServerDiscover => write!(f, "server/discover"),
+            Self::SubscriptionsListen => write!(f, "subscriptions/listen"),
+            Self::TasksUpdate => write!(f, "tasks/update"),
+            Self::NotificationsSubscriptionsAcknowledged => {
+                write!(f, "notifications/subscriptions/acknowledged")
+            }
+            Self::NotificationsTasks => write!(f, "notifications/tasks"),
             Self::Custom(s) => write!(f, "{s}"),
         }
     }
@@ -208,6 +231,13 @@ impl McpMethod {
             "notifications/roots/list_changed" => Self::NotificationsRootsListChanged,
             "notifications/tasks/status" => Self::NotificationsTasksStatus,
             "notifications/elicitation/complete" => Self::NotificationsElicitationComplete,
+            "server/discover" => Self::ServerDiscover,
+            "subscriptions/listen" => Self::SubscriptionsListen,
+            "tasks/update" => Self::TasksUpdate,
+            "notifications/subscriptions/acknowledged" => {
+                Self::NotificationsSubscriptionsAcknowledged
+            }
+            "notifications/tasks" => Self::NotificationsTasks,
             _ => return None,
         })
     }

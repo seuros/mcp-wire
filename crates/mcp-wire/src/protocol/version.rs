@@ -3,6 +3,8 @@
 //! MCP supports multiple protocol versions. This module handles version negotiation
 //! between client and server.
 
+use super::types::ErrorCode;
+
 /// Latest supported MCP protocol version
 pub const LATEST_PROTOCOL_VERSION: &str = ProtocolVersion::LATEST.as_str();
 
@@ -85,7 +87,10 @@ pub const JSON_RPC_VERSION: &str = "2.0";
 /// All supported protocol versions in order of preference
 ///
 /// Order matters: first match wins during negotiation
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[ProtocolVersion::ALL[0].as_str()];
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    ProtocolVersion::ALL[0].as_str(),
+    ProtocolVersion::ALL[1].as_str(),
+];
 
 /// Default minimum client versions
 ///
@@ -96,16 +101,35 @@ pub const DEFAULT_MIN_CLIENT_VERSIONS: &[(&str, &str)] =
 /// A protocol version this server speaks; a later revision compares greater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProtocolVersion {
-    /// MCP 2025-11-25
+    /// MCP 2025-11-25, the last revision with `initialize` and sessions.
     V2025_11_25,
+    /// MCP 2026-07-28, stateless: every request carries its own `_meta`.
+    V2026_07_28,
 }
 
 impl ProtocolVersion {
     /// Every version, newest (preferred) first.
-    pub const ALL: [Self; 1] = [Self::V2025_11_25];
+    pub const ALL: [Self; 2] = [Self::V2026_07_28, Self::V2025_11_25];
 
-    /// The version the server prefers.
+    /// The newest version.
     pub const LATEST: Self = Self::ALL[0];
+
+    /// The newest version negotiated by `initialize`.
+    pub const LATEST_HANDSHAKE: Self = Self::V2025_11_25;
+
+    /// Whether requests of this version carry their own `_meta` instead of a session.
+    pub const fn is_stateless(self) -> bool {
+        matches!(self, Self::V2026_07_28)
+    }
+
+    /// The JSON-RPC code this version uses for a resource that does not exist.
+    pub const fn resource_not_found_code(self) -> i32 {
+        if self.is_stateless() {
+            ErrorCode::INVALID_PARAMS
+        } else {
+            ErrorCode::RESOURCE_NOT_FOUND
+        }
+    }
 
     /// The version named `version`, if this server speaks it.
     pub fn parse(version: &str) -> Option<Self> {
@@ -118,6 +142,7 @@ impl ProtocolVersion {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::V2025_11_25 => "2025-11-25",
+            Self::V2026_07_28 => "2026-07-28",
         }
     }
 }
@@ -138,13 +163,12 @@ pub const fn latest_supported_protocol_version() -> &'static str {
     ProtocolVersion::LATEST.as_str()
 }
 
-/// Negotiate protocol version between client and server
-///
-/// Returns the client's version if supported, otherwise the server's latest
-/// supported version. Per MCP, the client should disconnect if it cannot
-/// support the server-selected version.
+/// The `initialize` version for a client asking `client_version`: its own
+/// if that is a handshake version, else the newest handshake version.
 pub fn negotiate_protocol_version(client_version: &str) -> ProtocolVersion {
-    ProtocolVersion::parse(client_version).unwrap_or(ProtocolVersion::LATEST)
+    ProtocolVersion::parse(client_version)
+        .filter(|version| !version.is_stateless())
+        .unwrap_or(ProtocolVersion::LATEST_HANDSHAKE)
 }
 
 #[cfg(test)]

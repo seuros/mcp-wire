@@ -81,7 +81,41 @@ impl Task {
         }
         Value::Object(object)
     }
+
+    /// The tasks extension's `DetailedTask`: the task with its `outcome`
+    /// inlined once it ended, a result (an `isError` one too) as `completed`
+    /// and a JSON-RPC error as `failed`.
+    pub fn into_detailed_value(
+        mut self,
+        outcome: Option<&Result<serde_json::Value, super::JsonRpcError>>,
+    ) -> serde_json::Value {
+        use serde_json::Value;
+        let (ttl, poll_interval) = (self.ttl, self.poll_interval.take());
+        if matches!(outcome, Some(Ok(_))) && self.status == TaskStatus::Failed {
+            self.status = TaskStatus::Completed;
+        }
+        let Value::Object(mut object) = self.into_value() else {
+            unreachable!("Task::into_value builds an object")
+        };
+        object.remove("ttl");
+        object.insert("ttlMs".into(), ttl.map_or(Value::Null, Value::from));
+        if let Some(interval) = poll_interval {
+            object.insert("pollIntervalMs".into(), interval.into());
+        }
+        match outcome {
+            Some(Ok(result)) => object.insert("result".into(), result.clone()),
+            Some(Err(error)) => object.insert("error".into(), serde_json::json!(error)),
+            None => None,
+        };
+        Value::Object(object)
+    }
 }
+
+/// Identifier of the tasks extension (SEP-2663), the stateless protocol's tasks.
+pub const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
+
+/// `resultType` of a result that is a task standing in for the real one.
+pub const TASK_RESULT_TYPE: &str = "task";
 
 /// A response to a task-augmented request
 #[derive(Debug, Clone, Serialize, Deserialize)]

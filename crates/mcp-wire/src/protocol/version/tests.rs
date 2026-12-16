@@ -23,12 +23,38 @@ fn test_negotiate_unsupported_version() {
 }
 
 #[test]
+fn a_stateless_version_is_never_negotiated_by_initialize() {
+    assert_eq!(
+        negotiate_protocol_version("2026-07-28"),
+        ProtocolVersion::V2025_11_25
+    );
+}
+
+#[test]
 fn versions_round_trip_their_names() {
-    assert_eq!(ProtocolVersion::LATEST, ProtocolVersion::V2025_11_25);
-    assert_eq!(SUPPORTED_PROTOCOL_VERSIONS, ["2025-11-25"]);
+    assert_eq!(ProtocolVersion::LATEST, ProtocolVersion::V2026_07_28);
+    assert_eq!(
+        ProtocolVersion::LATEST_HANDSHAKE,
+        ProtocolVersion::V2025_11_25
+    );
+    assert_eq!(SUPPORTED_PROTOCOL_VERSIONS, ["2026-07-28", "2025-11-25"]);
     for version in ProtocolVersion::ALL {
         assert_eq!(ProtocolVersion::parse(version.as_str()), Some(version));
         assert_eq!(version.to_string(), version.as_str());
     }
     assert_eq!(ProtocolVersion::parse("2099-01-01"), None);
+}
+
+#[test]
+fn only_the_stateless_version_folds_resource_not_found_into_invalid_params() {
+    assert!(ProtocolVersion::V2026_07_28.is_stateless());
+    assert!(!ProtocolVersion::V2025_11_25.is_stateless());
+    assert_eq!(
+        ProtocolVersion::V2026_07_28.resource_not_found_code(),
+        -32602
+    );
+    assert_eq!(
+        ProtocolVersion::V2025_11_25.resource_not_found_code(),
+        -32002
+    );
 }

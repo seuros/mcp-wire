@@ -68,9 +68,9 @@ impl Annotations {
     pub fn into_value(self) -> serde_json::Value {
         use serde_json::{Map, Value};
         let mut object = Map::new();
-        if let Some(priority) = self.priority {
-            object.insert("priority".into(), Value::from(priority.get()));
-        }
+        super::types::insert_with(&mut object, "priority", self.priority, |priority| {
+            Value::from(priority.get())
+        });
         if let Some(audience) = self.audience {
             object.insert(
                 "audience".into(),

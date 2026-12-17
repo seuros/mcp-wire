@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::content::annotations::{Annotations, Priority};
 use crate::content::types::{
     AudioContent, AudioTag, ContentBlock, Icon, ImageContent, ImageTag, TextContent, TextTag,
-    content_object, insert_object, insert_string,
+    content_object, insert_object, insert_string, insert_with,
 };
 use crate::tools::{ToolDefinitionError, ToolInfo, validate_tool_schemas};
 
@@ -363,9 +363,7 @@ impl SamplingContent {
                     Value::Array(content.into_iter().map(ContentBlock::into_value).collect()),
                 );
                 insert_object(&mut object, "structuredContent", structured_content);
-                if let Some(is_error) = is_error {
-                    object.insert("isError".into(), Value::Bool(is_error));
-                }
+                insert_with(&mut object, "isError", is_error, Value::Bool);
                 Value::Object(object)
             }
         }
@@ -644,15 +642,10 @@ impl CreateMessageParams {
             ("maxTokens".into(), self.max_tokens.into()),
         ]);
         insert_string(&mut object, "systemPrompt", self.system_prompt);
-        if let Some(temperature) = self.temperature {
-            object.insert("temperature".into(), temperature.into());
-        }
-        if let Some(stop_sequences) = self.stop_sequences {
-            object.insert(
-                "stopSequences".into(),
-                Value::Array(stop_sequences.into_iter().map(Value::String).collect()),
-            );
-        }
+        insert_with(&mut object, "temperature", self.temperature, Value::from);
+        insert_with(&mut object, "stopSequences", self.stop_sequences, |stops| {
+            Value::Array(stops.into_iter().map(Value::String).collect())
+        });
         if let Some(tools) = self.tools {
             object.insert("tools".into(), try_array(tools, SamplingTool::into_value)?);
         }

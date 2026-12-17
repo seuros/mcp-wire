@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 
 use super::capabilities::EmptyObject;
 use crate::content::types::insert_string;
+use crate::content::types::insert_with;
 
 /// Extension identifier negotiated in `capabilities.extensions`.
 pub const EXTENSION_ID: &str = "io.modelcontextprotocol/ui";
@@ -222,13 +223,11 @@ impl UiResourceMeta {
             csp.validate()?;
             ui.insert("csp".into(), csp.into_value());
         }
-        if let Some(permissions) = self.permissions {
-            ui.insert("permissions".into(), permissions.into_value());
-        }
+        insert_with(&mut ui, "permissions", self.permissions, |permissions| {
+            permissions.into_value()
+        });
         insert_string(&mut ui, "domain", self.domain);
-        if let Some(prefers_border) = self.prefers_border {
-            ui.insert("prefersBorder".into(), Value::Bool(prefers_border));
-        }
+        insert_with(&mut ui, "prefersBorder", self.prefers_border, Value::Bool);
         Ok(ui_meta(ui))
     }
 }

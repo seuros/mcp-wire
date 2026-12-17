@@ -101,9 +101,7 @@ impl CallToolResult {
                     .collect(),
             ),
         );
-        if let Some(is_error) = self.is_error {
-            object.insert("isError".into(), Value::Bool(is_error));
-        }
+        crate::content::types::insert_with(&mut object, "isError", self.is_error, Value::Bool);
         insert_object(&mut object, "structuredContent", self.structured_content);
         insert_object(&mut object, "_meta", self.meta);
         Value::Object(object)

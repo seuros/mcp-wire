@@ -59,7 +59,7 @@ pub struct DiscoverResult {
 }
 
 /// A request the client answers before retrying.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "method", content = "params")]
 pub enum InputRequest {
     /// Ask the user.
@@ -71,6 +71,132 @@ pub enum InputRequest {
     /// Ask for the workspace roots.
     #[serde(rename = "roots/list")]
     Roots,
+    /// Ask through a method an extension defines.
+    #[serde(untagged)]
+    Extension(ExtensionRequest),
+}
+
+const ELICITATION: &str = "elicitation/create";
+const SAMPLING: &str = "sampling/createMessage";
+const ROOTS: &str = "roots/list";
+
+/// The `method` and `params` of a request object, each given at most once.
+struct Envelope;
+
+/// Parameters as read: typed when the method came first and has a type.
+enum Params {
+    Sampling(Box<CreateMessageParams>),
+    Value(Value),
+}
+
+impl<'de> serde::de::Visitor<'de> for Envelope {
+    type Value = (String, Option<Params>);
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a request object naming its method")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error as _;
+
+        let (mut method, mut params) = (None, None);
+        while let Some(field) = map.next_key::<String>()? {
+            match field.as_str() {
+                "method" if method.is_some() => return Err(A::Error::duplicate_field("method")),
+                "params" if params.is_some() => return Err(A::Error::duplicate_field("params")),
+                "method" => method = Some(map.next_value::<String>()?),
+                "params" if method.as_deref() == Some(SAMPLING) => {
+                    params = Some(Params::Sampling(map.next_value()?));
+                }
+                "params" => params = Some(Params::Value(map.next_value()?)),
+                _ => drop(map.next_value::<serde::de::IgnoredAny>()?),
+            }
+        }
+        Ok((
+            method.ok_or_else(|| A::Error::missing_field("method"))?,
+            params,
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for InputRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        let (method, params) = deserializer.deserialize_map(Envelope)?;
+        let invalid = || D::Error::custom(format!("invalid parameters for {method}"));
+        let params = match params {
+            Some(Params::Sampling(params)) => return Ok(Self::Sampling(params)),
+            Some(Params::Value(params)) => Some(params),
+            None => None,
+        };
+        match (method.as_str(), params) {
+            (ELICITATION, Some(params @ Value::Object(_))) => Ok(Self::Elicitation(params)),
+            (SAMPLING, Some(params @ Value::Object(_))) => serde_json::from_value(params)
+                .map(Self::Sampling)
+                .map_err(D::Error::custom),
+            (ROOTS, None | Some(Value::Null | Value::Object(_))) => Ok(Self::Roots),
+            (ELICITATION | SAMPLING | ROOTS, _) => Err(invalid()),
+            (_, params) => ExtensionRequest::new(method.clone(), params)
+                .map(Self::Extension)
+                .map_err(|_| invalid()),
+        }
+    }
+}
+
+/// A request of an extension: its method and the parameters it defines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtensionRequest {
+    method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<Value>,
+}
+
+/// Why a method and parameters are no extension request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExtensionRequestError {
+    /// The method is one the protocol defines.
+    #[error("{0} is a protocol method, not an extension's")]
+    ProtocolMethod(String),
+    /// The parameters are given and are no object.
+    #[error("the parameters of {0} must be an object when given")]
+    Parameters(String),
+}
+
+impl ExtensionRequest {
+    /// The request `method` with `params`, an object when given.
+    ///
+    /// # Errors
+    ///
+    /// When `method` is one the protocol defines, or `params` is no object.
+    pub fn new(
+        method: impl Into<String>,
+        params: Option<Value>,
+    ) -> Result<Self, ExtensionRequestError> {
+        let method = method.into();
+        if [ELICITATION, SAMPLING, ROOTS].contains(&method.as_str()) {
+            return Err(ExtensionRequestError::ProtocolMethod(method));
+        }
+        if params.as_ref().is_some_and(|params| !params.is_object()) {
+            return Err(ExtensionRequestError::Parameters(method));
+        }
+        Ok(Self { method, params })
+    }
+
+    /// The extension's method.
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+
+    /// The parameters, as the extension shapes them.
+    pub const fn params(&self) -> Option<&Value> {
+        self.params.as_ref()
+    }
+
+    /// The method and parameters, taken apart.
+    pub fn into_parts(self) -> (String, Option<Value>) {
+        (self.method, self.params)
+    }
 }
 
 impl From<CreateElicitationRequest> for InputRequest {

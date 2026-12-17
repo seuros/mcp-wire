@@ -424,9 +424,9 @@ impl Icon {
                 ),
             );
         }
-        if let Some(theme) = self.theme {
-            object.insert("theme".into(), Value::String(theme.as_str().to_owned()));
-        }
+        insert_with(&mut object, "theme", self.theme, |theme| {
+            Value::String(theme.as_str().to_owned())
+        });
         Value::Object(object)
     }
 
@@ -518,15 +518,10 @@ impl ResourceLink {
         insert_string(&mut object, "title", self.title);
         insert_string(&mut object, "description", self.description);
         insert_string(&mut object, "mimeType", self.mime_type);
-        if let Some(icons) = self.icons {
-            object.insert(
-                "icons".into(),
-                Value::Array(icons.into_iter().map(Icon::into_value).collect()),
-            );
-        }
-        if let Some(size) = self.size {
-            object.insert("size".into(), Value::from(size));
-        }
+        insert_with(&mut object, "icons", self.icons, |icons| {
+            Value::Array(icons.into_iter().map(Icon::into_value).collect())
+        });
+        insert_with(&mut object, "size", self.size, Value::from);
         Value::Object(object)
     }
 
@@ -758,8 +753,17 @@ impl From<ResourceContent> for ContentBlock {
 /// Insert an optional string, moving an owned buffer or materializing a
 /// borrowed `Cow` (the JSON tree owns its strings).
 pub fn insert_string(object: &mut Map<String, Value>, key: &str, value: Option<impl Into<String>>) {
+    insert_with(object, key, value, |value| Value::String(value.into()));
+}
+
+pub(crate) fn insert_with<T>(
+    object: &mut Map<String, Value>,
+    key: &str,
+    value: Option<T>,
+    to_value: impl FnOnce(T) -> Value,
+) {
     if let Some(value) = value {
-        object.insert(key.into(), Value::String(value.into()));
+        object.insert(key.into(), to_value(value));
     }
 }
 
@@ -783,9 +787,12 @@ pub(crate) fn content_object(
 ) -> Map<String, Value> {
     let mut object = Map::new();
     object.insert("type".into(), Value::String(content_type.to_owned()));
-    if let Some(annotations) = annotations {
-        object.insert("annotations".into(), annotations.into_value());
-    }
+    insert_with(
+        &mut object,
+        "annotations",
+        annotations,
+        Annotations::into_value,
+    );
     insert_object(&mut object, "_meta", meta);
     object
 }

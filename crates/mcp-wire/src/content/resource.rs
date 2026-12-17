@@ -128,23 +128,21 @@ impl ResourceContent {
         Self::text(uri, html).with_mime_type(crate::protocol::apps::MIME_TYPE)
     }
 
-    /// Set or override the MIME type
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use mcp_wire::content::resource::ResourceContent;
-    ///
-    /// let json_string = serde_json::json!({"ok": true}).to_string();
-    /// let content =
-    ///     ResourceContent::text("file:///data.json", json_string).with_mime_type("application/json");
-    /// assert_eq!(content.mime_type.as_deref(), Some("application/json"));
-    /// ```
-    #[must_use]
-    pub fn with_mime_type(mut self, mime_type: impl Into<Cow<'static, str>>) -> Self {
-        self.mime_type = Some(mime_type.into());
-        self
-    }
+    fluent_setter!(
+        /// Set or override the MIME type
+        ///
+        /// # Examples
+        ///
+        /// ```rust
+        /// use mcp_wire::content::resource::ResourceContent;
+        ///
+        /// let json_string = serde_json::json!({"ok": true}).to_string();
+        /// let content = ResourceContent::text("file:///data.json", json_string)
+        ///     .with_mime_type("application/json");
+        /// assert_eq!(content.mime_type.as_deref(), Some("application/json"));
+        /// ```
+        pub fn with_mime_type(mime_type: impl Into<Cow<'static, str>>) => some_into mime_type
+    );
 
     /// Create a binary resource with base64-encoded data
     ///
@@ -165,12 +163,10 @@ impl ResourceContent {
         Self::new(uri, ResourcePayload::Blob(data.into())).with_mime_type(mime_type)
     }
 
-    /// Set protocol metadata.
-    #[must_use]
-    pub fn with_meta(mut self, meta: Map<String, Value>) -> Self {
-        self.meta = Some(meta);
-        self
-    }
+    fluent_setter!(
+        /// Set protocol metadata.
+        pub fn with_meta(meta: Map<String, Value>) => some meta
+    );
 }
 
 impl Serialize for ResourceContent {
@@ -180,14 +176,10 @@ impl Serialize for ResourceContent {
     {
         let mut state = serializer.serialize_struct("ResourceContent", 4)?;
         state.serialize_field("uri", &self.uri)?;
-        if let Some(mime_type) = &self.mime_type {
-            state.serialize_field("mimeType", mime_type)?;
-        }
+        crate::utils::serialize_some(&mut state, "mimeType", self.mime_type.as_ref())?;
         let (ResourcePayload::Text(payload) | ResourcePayload::Blob(payload)) = &self.payload;
         state.serialize_field(self.payload.key(), payload)?;
-        if let Some(meta) = &self.meta {
-            state.serialize_field("_meta", meta)?;
-        }
+        crate::utils::serialize_some(&mut state, "_meta", self.meta.as_ref())?;
         state.end()
     }
 }

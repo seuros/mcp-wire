@@ -132,18 +132,13 @@ impl Serialize for CompletionInfo {
         S: serde::Serializer,
     {
         let values = &self.values[..self.values.len().min(MAX_COMPLETION_VALUES)];
-        let truncated = values.len() < self.values.len();
-        let has_more = if truncated { Some(true) } else { self.has_more };
+        let has_more = self.wire_has_more();
         let total = self.wire_total();
         let field_count = 1 + usize::from(total.is_some()) + usize::from(has_more.is_some());
         let mut state = serializer.serialize_struct("CompletionInfo", field_count)?;
         state.serialize_field("values", values)?;
-        if let Some(total) = total {
-            state.serialize_field("total", &total)?;
-        }
-        if let Some(has_more) = has_more {
-            state.serialize_field("hasMore", &has_more)?;
-        }
+        crate::utils::serialize_some(&mut state, "total", total.as_ref())?;
+        crate::utils::serialize_some(&mut state, "hasMore", has_more.as_ref())?;
         state.end()
     }
 }
@@ -179,7 +174,7 @@ impl<'de> Deserialize<'de> for CompletionInfo {
 impl CompletionInfo {
     /// Convert to JSON with the same value limit and hasMore behavior as Serialize.
     pub fn into_value(mut self) -> Value {
-        let truncated = self.values.len() > MAX_COMPLETION_VALUES;
+        let has_more = self.wire_has_more();
         let total = self.wire_total();
         self.values.truncate(MAX_COMPLETION_VALUES);
         let mut object = Map::new();
@@ -192,12 +187,8 @@ impl CompletionInfo {
                     .collect(),
             ),
         );
-        if let Some(total) = total {
-            object.insert("total".into(), total.into());
-        }
-        if let Some(has_more) = if truncated { Some(true) } else { self.has_more } {
-            object.insert("hasMore".into(), Value::Bool(has_more));
-        }
+        crate::content::types::insert_with(&mut object, "total", total, Value::from);
+        crate::content::types::insert_with(&mut object, "hasMore", has_more, Value::Bool);
         Value::Object(object)
     }
 
@@ -222,6 +213,13 @@ impl CompletionInfo {
     }
 
     /// The total available: at least every value held, which the schema says `total` may exceed.
+    const fn wire_has_more(&self) -> Option<bool> {
+        if self.values.len() > MAX_COMPLETION_VALUES {
+            return Some(true);
+        }
+        self.has_more
+    }
+
     fn wire_total(&self) -> Option<usize> {
         self.total.map(|total| total.max(self.values.len()))
     }

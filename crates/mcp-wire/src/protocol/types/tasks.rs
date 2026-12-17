@@ -76,9 +76,12 @@ impl Task {
             ("ttl".into(), self.ttl.map_or(Value::Null, Value::from)),
         ]);
         crate::content::types::insert_string(&mut object, "statusMessage", self.status_message);
-        if let Some(interval) = self.poll_interval {
-            object.insert("pollInterval".into(), interval.into());
-        }
+        crate::content::types::insert_with(
+            &mut object,
+            "pollInterval",
+            self.poll_interval,
+            Value::from,
+        );
         Value::Object(object)
     }
 
@@ -99,9 +102,12 @@ impl Task {
         };
         object.remove("ttl");
         object.insert("ttlMs".into(), ttl.map_or(Value::Null, Value::from));
-        if let Some(interval) = poll_interval {
-            object.insert("pollIntervalMs".into(), interval.into());
-        }
+        crate::content::types::insert_with(
+            &mut object,
+            "pollIntervalMs",
+            poll_interval,
+            Value::from,
+        );
         match outcome {
             Some(Ok(result)) => object.insert("result".into(), result.clone()),
             Some(Err(error)) => object.insert("error".into(), serde_json::json!(error)),

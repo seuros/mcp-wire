@@ -154,9 +154,12 @@ impl ToolInfo {
         if let Some(execution) = self.execution {
             object.insert("execution".into(), serde_json::to_value(execution)?);
         }
-        if let Some(annotations) = self.annotations {
-            object.insert("annotations".into(), annotations.into_value());
-        }
+        crate::content::types::insert_with(
+            &mut object,
+            "annotations",
+            self.annotations,
+            crate::protocol::types::ToolAnnotations::into_value,
+        );
         Ok(Value::Object(object))
     }
 }

@@ -1,5 +1,4 @@
 use std::fmt;
-use std::hash::{Hash, Hasher};
 
 use serde::de::{Error as _, Visitor};
 use serde::ser::{Error as _, SerializeStruct};
@@ -8,6 +7,7 @@ use serde_json::Value;
 
 use crate::protocol::capabilities::ClientCapabilities;
 use crate::protocol::version::SUPPORTED_PROTOCOL_VERSIONS;
+use crate::utils::serialize_some;
 
 const VERSION_ERROR: &str = "JSON-RPC version must be exactly \"2.0\"";
 
@@ -53,6 +53,16 @@ macro_rules! owned_value_decoding {
 
 macro_rules! impl_string_number_conversions {
     ($name:ident, $deserialize_error:literal) => {
+        impl $name {
+            /// Its JSON representation.
+            pub fn to_value(&self) -> Value {
+                match self {
+                    Self::String(value) => Value::String(value.clone()),
+                    Self::Number(value) => Value::Number(value.clone()),
+                }
+            }
+        }
+
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
             where
@@ -104,7 +114,7 @@ macro_rules! impl_string_number_conversions {
 /// A JSON-RPC request identifier.
 ///
 /// MCP request identifier represented as a string or JSON number.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RequestId {
     /// Numeric ID
     Number(serde_json::Number),
@@ -126,14 +136,6 @@ impl RequestId {
     /// Create a string request ID
     pub fn string(s: impl Into<std::string::String>) -> Self {
         Self::String(s.into())
-    }
-
-    /// Convert to a `serde_json::Value`
-    pub fn to_value(&self) -> Value {
-        match self {
-            Self::Number(n) => Value::Number(n.clone()),
-            Self::String(s) => Value::String(s.clone()),
-        }
     }
 
     /// Try to convert from a `serde_json::Value`
@@ -169,28 +171,6 @@ impl Serialize for RequestId {
 
 impl_string_number_conversions!(RequestId, "request id must be a string or integer");
 
-impl PartialEq for RequestId {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Number(a), Self::Number(b)) => a == b,
-            (Self::String(a), Self::String(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for RequestId {}
-
-impl Hash for RequestId {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
-        match self {
-            Self::Number(n) => n.hash(state),
-            Self::String(s) => s.hash(state),
-        }
-    }
-}
-
 /// Opaque token used to correlate progress notifications with a request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProgressToken {
@@ -201,14 +181,6 @@ pub enum ProgressToken {
 }
 
 impl ProgressToken {
-    /// Convert the token to its JSON representation.
-    pub fn to_value(&self) -> Value {
-        match self {
-            Self::String(value) => Value::String(value.clone()),
-            Self::Number(value) => Value::Number(value.clone()),
-        }
-    }
-
     /// Convert a valid JSON string or number to a progress token.
     pub fn from_value(value: &Value) -> Option<Self> {
         match value {
@@ -402,13 +374,9 @@ impl Serialize for JsonRpcRequest {
             2 + usize::from(self.id.is_some()) + usize::from(self.params.is_some()),
         )?;
         state.serialize_field("jsonrpc", &self.jsonrpc)?;
-        if let Some(id) = &self.id {
-            state.serialize_field("id", id)?;
-        }
+        serialize_some(&mut state, "id", self.id.as_ref())?;
         state.serialize_field("method", &self.method)?;
-        if let Some(params) = &self.params {
-            state.serialize_field("params", params)?;
-        }
+        serialize_some(&mut state, "params", self.params.as_ref())?;
         state.end()
     }
 }
@@ -536,9 +504,7 @@ impl Serialize for JsonRpcResponse {
 
         let mut state = serializer.serialize_struct("JsonRpcResponse", 3)?;
         state.serialize_field("jsonrpc", &self.jsonrpc)?;
-        if let Some(id) = &self.id {
-            state.serialize_field("id", id)?;
-        }
+        serialize_some(&mut state, "id", self.id.as_ref())?;
         if let Some(result) = &self.result {
             state.serialize_field("result", result)?;
         } else if let Some(error) = &self.error {

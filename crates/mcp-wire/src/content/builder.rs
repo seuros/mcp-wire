@@ -183,40 +183,30 @@ impl ResourceLinkBuilder {
         }
     }
 
-    /// Set the programmatic resource name.
-    #[must_use]
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
-        self
-    }
+    fluent_setter!(
+        /// Set the programmatic resource name.
+        pub fn with_name(name: impl Into<String>) => some_into name
+    );
 
-    /// Set title
-    #[must_use]
-    pub fn with_title(mut self, title: impl Into<String>) -> Self {
-        self.title = Some(title.into());
-        self
-    }
+    fluent_setter!(
+        /// Set title
+        pub fn with_title(title: impl Into<String>) => some_into title
+    );
 
-    /// Set the resource description.
-    #[must_use]
-    pub fn with_description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
+    fluent_setter!(
+        /// Set the resource description.
+        pub fn with_description(description: impl Into<String>) => some_into description
+    );
 
-    /// Set the resource MIME type.
-    #[must_use]
-    pub fn with_mime_type(mut self, mime_type: impl Into<Cow<'static, str>>) -> Self {
-        self.mime_type = Some(mime_type.into());
-        self
-    }
+    fluent_setter!(
+        /// Set the resource MIME type.
+        pub fn with_mime_type(mime_type: impl Into<Cow<'static, str>>) => some_into mime_type
+    );
 
-    /// Set the resource icons.
-    #[must_use]
-    pub fn with_icons(mut self, icons: Vec<Icon>) -> Self {
-        self.icons = Some(icons);
-        self
-    }
+    fluent_setter!(
+        /// Set the resource icons.
+        pub fn with_icons(icons: Vec<Icon>) => some icons
+    );
 
     /// Set the raw resource size in bytes.
     #[must_use]

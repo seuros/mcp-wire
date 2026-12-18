@@ -1386,12 +1386,12 @@ dependencies = [
 
 [[package]]
 name = "mcp-guest"
-version = "0.34.0"
+version = "0.35.0"
 dependencies = [
  "base64",
  "chrono-machines",
  "mcp-host",
- "mcp-wire 0.4.0",
+ "mcp-wire",
  "rama",
  "rand",
  "serde",
@@ -1406,9 +1406,9 @@ dependencies = [
 
 [[package]]
 name = "mcp-host"
-version = "0.34.0"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08f9330674284ac1d6dea5434b643707b5f4bc734c01c9b0f60034609ec24e8"
+checksum = "10a834993cfa29c0a7aed67cdebe81af94856eee03460f78e6860fb038220e60"
 dependencies = [
  "arc-swap",
  "base64",
@@ -1423,7 +1423,7 @@ dependencies = [
  "ignore",
  "jiff",
  "mcp-host-macros",
- "mcp-wire 0.3.1",
+ "mcp-wire",
  "parking_lot 0.13.0",
  "rama",
  "rand",
@@ -1434,6 +1434,8 @@ dependencies = [
  "shed-machines",
  "state-machines",
  "strum",
+ "subtle",
+ "supervisor-machines",
  "thiserror",
  "throttle-machines",
  "tokio",
@@ -1442,9 +1444,9 @@ dependencies = [
 
 [[package]]
 name = "mcp-host-macros"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64cb8c917b41dfaf327a9c17e3164c20f4515dd882b66d6e642c2dab8a1fe6b7"
+checksum = "b80f176ccc8c05e0cd72bf5f50146b26483db24b29d1921f798abfd510c1b077"
 dependencies = [
  "darling",
  "proc-macro-crate",
@@ -1455,24 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-wire"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41546ac468b8e7ab45f9b537e3dc76157d4f0d5c55c28226161168284c4852c9"
-dependencies = [
- "base64",
- "fluent-uri",
- "jiff",
- "regex",
- "serde",
- "serde_json",
- "strum",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "mcp-wire"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "fluent-uri",
@@ -2870,9 +2855,9 @@ dependencies = [
 
 [[package]]
 name = "shed-machines"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59bffd674aae5e7b76ad59acdef0cc58ed99f2f6049ef6a245ab8b5e52713080"
+checksum = "2676eb152bf6fb1884174edf90c085ca0b09ca54f0915ca462e949dac076702f"
 
 [[package]]
 name = "shlex"
@@ -3031,6 +3016,12 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "supervisor-machines"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02848dc712fb1b9414f1471dcb3cd0167160848496d86dc1d6e4f0868054c5af"
 
 [[package]]
 name = "symlink"

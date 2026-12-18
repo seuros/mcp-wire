@@ -10,7 +10,7 @@ repository = "https://github.com/seuros/mcp-wire"
 authors = ["Abdelkader Boudih <oss@seuros.com>"]
 
 [workspace.dependencies]
-mcp-wire = { version = "0.4.0", path = "crates/mcp-wire" }
+mcp-wire = { version = "0.5.0", path = "crates/mcp-wire" }
 base64 = "0.23.1"
 chrono-machines = "0.13"
 jiff = "1"

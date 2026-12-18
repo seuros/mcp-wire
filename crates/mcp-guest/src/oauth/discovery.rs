@@ -51,6 +51,7 @@ pub struct Discovery {
     pub server: AuthorizationServerMetadata,
     advertised: bool,
     challenge_scope: Option<String>,
+    pub(crate) application_type: Option<super::ApplicationType>,
     pub(crate) http: Fetcher,
 }
 
@@ -156,6 +157,7 @@ pub(crate) async fn discover_with(
         server,
         advertised,
         challenge_scope: challenge.and_then(|challenge| challenge.scope.clone()),
+        application_type: None,
         http,
     })
 }
@@ -172,13 +174,7 @@ async fn fetch_resource_metadata(
         candidates.push(hint);
     }
     candidates.extend(well_known(endpoint, &[PROTECTED_RESOURCE], true));
-
-    for candidate in candidates {
-        if let Some(metadata) = http.get_json(&candidate).await? {
-            return Ok(Some(metadata));
-        }
-    }
-    Ok(None)
+    first_found(http, candidates).await
 }
 
 async fn fetch_server_metadata(
@@ -194,6 +190,13 @@ async fn fetch_server_metadata(
         ));
         candidates.push(appended);
     }
+    first_found(http, candidates).await
+}
+
+async fn first_found<T: serde::de::DeserializeOwned>(
+    http: &Fetcher,
+    candidates: Vec<Url>,
+) -> Result<Option<T>, OAuthError> {
     for candidate in candidates {
         if let Some(metadata) = http.get_json(&candidate).await? {
             return Ok(Some(metadata));

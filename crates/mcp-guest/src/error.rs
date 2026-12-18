@@ -83,8 +83,8 @@ impl GuestError {
                 message: message.clone(),
                 data: data.clone(),
             },
-            Self::Transport(io) => Self::Http(io.to_string()),
-            Self::Json(json) => Self::Protocol(json.to_string()),
+            Self::Transport(io) => Self::Transport(std::io::Error::new(io.kind(), io.to_string())),
+            Self::Json(json) => Self::Json(serde::de::Error::custom(json)),
         }
     }
 
@@ -113,8 +113,10 @@ impl GuestError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Transport(_) | Self::Timeout(_) | Self::Disconnected | Self::Http(_) => true,
+            Self::Server { data, .. } => {
+                data.as_ref().and_then(|data| data.get("type")) == Some(&Value::from("rate_limit"))
+            }
             Self::Json(_)
-            | Self::Server { .. }
             | Self::VersionMismatch { .. }
             | Self::UnsupportedProtocolVersion(_)
             | Self::Cancelled
@@ -132,11 +134,13 @@ impl GuestError {
         matches!(self, Self::Timeout(_))
     }
 
-    /// Suggested retry delay, if supplied by the error.
-    ///
-    /// Guest errors currently carry no retry-delay information.
+    /// Suggested retry delay: the `Retry-After` of a busy HTTP answer, kept as `data.retryAfter`.
     pub fn retry_after(&self) -> Option<Duration> {
-        None
+        let Self::Server { data, .. } = self else {
+            return None;
+        };
+        let seconds = data.as_ref()?.get("retryAfter")?.as_u64()?;
+        Some(Duration::from_secs(seconds))
     }
 }
 

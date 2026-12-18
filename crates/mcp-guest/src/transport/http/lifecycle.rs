@@ -1,26 +1,34 @@
-use chrono_machines::Exponential;
+use crate::backoff::reconnect_retry;
+use crate::backoff::retry;
 use chrono_machines::Retry;
 use state_machines::state_machine;
 use std::num::NonZeroU8;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::{JoinHandle, JoinSet};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SessionIdentity {
+    pub id: Option<Arc<str>>,
+    pub generation: u64,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct SessionData {
     pub cached_initialize: Option<super::JsonRpcMessage>,
-    pub session_id: Option<String>,
+    pub session: SessionIdentity,
     pub negotiated_version: Option<String>,
     pub last_event_id: Option<String>,
-    pub recovered_generation: Option<u64>,
+    pub lost: bool,
     pub streams: JoinSet<()>,
 }
 
 impl SessionData {
     pub fn clear(&mut self) {
-        self.session_id = None;
+        self.session.id = None;
         self.negotiated_version = None;
         self.last_event_id = None;
-        self.recovered_generation = None;
+        self.lost = true;
     }
 }
 
@@ -32,20 +40,12 @@ pub(super) struct StreamData {
     pub retry: Option<Duration>,
 }
 
-const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
-
-pub(super) fn reconnect_retry(base: Duration) -> Option<Retry> {
-    Exponential::new(base.min(RECONNECT_MAX_DELAY), 2.0, RECONNECT_MAX_DELAY, 1.0)
-        .map(|shape| Retry::new(shape.into(), None))
-}
-
 /// Consecutive failed attempts to resume a POST stream before its response
 /// is given up on; the request's own timeout fails its caller.
 const RESUME_ATTEMPTS: NonZeroU8 = NonZeroU8::new(5).unwrap();
 
 pub(super) fn resume_retry(base: Duration) -> Option<Retry> {
-    Exponential::new(base.min(RECONNECT_MAX_DELAY), 2.0, RECONNECT_MAX_DELAY, 1.0)
-        .map(|shape| Retry::new(shape.into(), Some(RESUME_ATTEMPTS)))
+    retry(base, Some(RESUME_ATTEMPTS))
 }
 
 impl Drop for StreamData {
@@ -182,8 +182,21 @@ impl Lifecycle {
     pub(super) fn stream(&mut self) -> Option<&mut StreamData> {
         self.sse.enabled_data_mut()
     }
+    pub(super) fn take_stream_task(&mut self) -> Option<JoinHandle<()>> {
+        self.stream().and_then(|stream| stream.task.take())
+    }
     pub(super) fn session(&mut self, event: HttpSessionEvent) -> bool {
         self.session.handle(event).is_ok()
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        event: HttpSessionEvent,
+    ) -> Result<(), crate::error::GuestError> {
+        if self.session(event) {
+            return Ok(());
+        }
+        Err(crate::error::GuestError::Disconnected)
     }
     pub(super) fn sse(&mut self, event: HttpSseEvent) -> bool {
         self.sse.handle(event).is_ok()

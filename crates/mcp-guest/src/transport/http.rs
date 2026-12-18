@@ -1,7 +1,6 @@
 use rama::telemetry::tracing;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -28,8 +27,11 @@ use url::Url;
 use crate::auth::Authorizer;
 use crate::auth::Challenge;
 use crate::error::GuestError;
+use crate::lock::lock;
 use crate::protocol::InitializeResult;
+use crate::stateless::HttpLink;
 use serde::Deserialize;
+use serde_json::Value;
 
 const MIME_APPLICATION_JSON: &str = "application/json";
 const MIME_TEXT_EVENT_STREAM: &str = "text/event-stream";
@@ -37,13 +39,49 @@ use crate::protocol::JsonRpcMessage;
 use crate::protocol::JsonRpcRequest;
 use crate::protocol::JsonRpcResponse;
 use crate::transport::MessageTransport;
+use crate::transport::RequestLifetime;
 use crate::transport::TransportFuture;
 
 const HEADER_SESSION_ID: &str = "Mcp-Session-Id";
 const HEADER_PROTOCOL_VERSION: &str = "Mcp-Protocol-Version";
 const HEADER_LAST_EVENT_ID: &str = "Last-Event-ID";
+const RECOVERY_DEADLINE: Duration = Duration::from_secs(10);
+
+const SESSION_HEADERS: [&str; 3] = [
+    HEADER_SESSION_ID,
+    HEADER_PROTOCOL_VERSION,
+    HEADER_LAST_EVENT_ID,
+];
+
+async fn abort_and_join(task: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+fn with_headers<'a>(
+    builder: rama::http::request::Builder,
+    headers: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> rama::http::request::Builder {
+    headers
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+        .fold(builder, |builder, (name, value)| {
+            builder.header(name, value)
+        })
+}
 
 pub(crate) type HttpClient = BoxService<Request, Response, OpaqueError>;
+
+type Refusal = (Option<String>, Challenge);
+type Refreshed = tokio::sync::watch::Receiver<Option<Result<bool, GuestError>>>;
+
+#[derive(Default)]
+struct Reauthorizing {
+    last: Option<(Refusal, Refreshed)>,
+    tasks: tokio::task::JoinSet<()>,
+}
 
 #[derive(Debug, Default)]
 struct StreamCursor {
@@ -53,7 +91,11 @@ struct StreamCursor {
 }
 
 mod lifecycle;
-use lifecycle::{HttpSessionEvent, HttpSseEvent, Lifecycle};
+use lifecycle::{HttpSessionEvent, HttpSseEvent, Lifecycle, SessionIdentity};
+
+mod stateless;
+use stateless::Exchange;
+use stateless::stateless_request;
 
 #[derive(Clone)]
 pub struct HttpClientConfig {
@@ -104,14 +146,21 @@ struct HttpTransportInner {
     inbound_rx: Mutex<mpsc::Receiver<JsonRpcMessage>>,
     lifecycle: std::sync::Mutex<Lifecycle>,
     closed: AtomicBool,
-    session_generation: AtomicU64,
     initialize_ready: Notify,
     shutdown_notify: Notify,
+    exchanges: std::sync::Mutex<std::collections::HashMap<String, (Arc<Notify>, bool)>>,
+    reauthorizing: std::sync::Mutex<Reauthorizing>,
+    after_probe: AtomicBool,
+    link: Arc<HttpLink>,
 }
 
 impl HttpTransport {
     pub fn new(config: HttpClientConfig) -> Arc<Self> {
         Self::with_client(config, EasyHttpWebClient::default().boxed())
+    }
+
+    pub(crate) fn link(&self) -> Arc<HttpLink> {
+        Arc::clone(&self.inner.link)
     }
 
     fn with_client(config: HttpClientConfig, client: HttpClient) -> Arc<Self> {
@@ -124,14 +173,17 @@ impl HttpTransport {
                 reconnect_delay: config.reconnect_delay,
                 recovery_lock: Mutex::new(()),
                 default_headers: config.default_headers,
+                link: Arc::default(),
                 authorizer: config.authorizer,
                 inbound_tx,
                 inbound_rx: Mutex::new(inbound_rx),
                 lifecycle: std::sync::Mutex::new(Lifecycle::new(config.reconnect_delay)),
                 closed: AtomicBool::new(false),
-                session_generation: AtomicU64::new(0),
                 initialize_ready: Notify::new(),
                 shutdown_notify: Notify::new(),
+                exchanges: std::sync::Mutex::default(),
+                reauthorizing: std::sync::Mutex::default(),
+                after_probe: AtomicBool::new(false),
             }),
         })
     }
@@ -147,10 +199,26 @@ impl Drop for HttpTransport {
 }
 
 impl HttpTransportInner {
+    fn endpoint_request<'a>(
+        &self,
+        method: &str,
+        headers: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> rama::http::request::Builder {
+        let builder = Request::builder()
+            .method(method)
+            .uri(self.endpoint.as_str());
+        with_headers(builder, headers)
+    }
+
+    fn ensure_open(&self) -> Result<(), GuestError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(GuestError::Disconnected);
+        }
+        Ok(())
+    }
+
     fn lifecycle(&self) -> std::sync::MutexGuard<'_, Lifecycle> {
-        self.lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.lifecycle)
     }
 
     fn current_lifecycle(
@@ -158,44 +226,41 @@ impl HttpTransportInner {
         generation: u64,
     ) -> Result<std::sync::MutexGuard<'_, Lifecycle>, GuestError> {
         let lifecycle = self.lifecycle();
-        if self.closed.load(Ordering::Acquire) {
-            return Err(GuestError::Disconnected);
-        }
-        if self.session_generation.load(Ordering::Acquire) != generation {
+        self.ensure_open()?;
+        let data = lifecycle.data().ok_or(GuestError::Disconnected)?;
+        if data.session.generation != generation {
             return Err(GuestError::SessionExpired);
         }
         Ok(lifecycle)
     }
 
-    async fn send_message(self: Arc<Self>, message: JsonRpcMessage) -> Result<(), GuestError> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(GuestError::Disconnected);
+    async fn send_message(
+        self: Arc<Self>,
+        message: JsonRpcMessage,
+        exchange: Option<Exchange>,
+        lifetime: Option<&RequestLifetime>,
+    ) -> Result<(), GuestError> {
+        self.ensure_open()?;
+        if let Some(request) = stateless_request(&message, &self.link) {
+            return self
+                .send_stateless(&message, request, exchange, lifetime)
+                .await;
         }
 
-        self.send_message_with_recovery(message, true, true).await
-    }
-
-    async fn send_message_with_recovery(
-        self: &Arc<Self>,
-        message: JsonRpcMessage,
-        allow_recovery: bool,
-        deliver_inbound: bool,
-    ) -> Result<(), GuestError> {
-        let generation = self.session_generation.load(Ordering::Acquire);
-        match self.send_message_once(&message, deliver_inbound).await {
-            Err(GuestError::SessionExpired)
-                if allow_recovery && !is_initialize_request(&message) =>
-            {
-                self.recover_session(generation).await?;
-                self.send_message_once(&message, deliver_inbound).await?;
+        let recovering = !is_initialize_request(&message);
+        if recovering && self.lifecycle().data().is_some_and(|data| data.lost) {
+            self.recover_session().await?;
+        }
+        match self.send_message_once(&message, true, lifetime).await {
+            Err(GuestError::SessionExpired) if recovering => {
+                self.recover_session().await?;
+                self.send_message_once(&message, true, lifetime).await?;
             }
             result => result?,
         }
 
         if is_initialized_notification(&message) {
-            if !self.lifecycle().session(HttpSessionEvent::Initialized) {
-                return Err(GuestError::Disconnected);
-            }
+            self.lifecycle().advance(HttpSessionEvent::Initialized)?;
             self.ensure_sse_task().await;
         }
 
@@ -206,26 +271,25 @@ impl HttpTransportInner {
         self: &Arc<Self>,
         message: &JsonRpcMessage,
         deliver_inbound: bool,
+        lifetime: Option<&RequestLifetime>,
     ) -> Result<(), GuestError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(GuestError::Disconnected);
-        }
+        self.ensure_open()?;
         let initialize_request = is_initialize_request(message);
         if initialize_request {
             let mut lifecycle = self.lifecycle();
-            if !lifecycle.session(HttpSessionEvent::BeginInitialization) {
-                return Err(GuestError::Disconnected);
-            }
+            lifecycle.advance(HttpSessionEvent::BeginInitialization)?;
             lifecycle
                 .data_mut()
                 .ok_or(GuestError::Disconnected)?
-                .cached_initialize = Some(message.clone());
+                .cached_initialize
+                .get_or_insert_with(|| message.clone());
         }
 
-        let generation = self.session_generation.load(Ordering::Acquire);
-        let response = self.post(message, initialize_request).await?;
+        let (response, session) = self
+            .post(message, initialize_request, &[], lifetime)
+            .await?;
 
-        self.handle_post_response(response, initialize_request, deliver_inbound, generation)
+        self.handle_post_response(response, initialize_request, deliver_inbound, session)
             .await
     }
 
@@ -233,38 +297,61 @@ impl HttpTransportInner {
         &self,
         message: &JsonRpcMessage,
         initialize_request: bool,
-    ) -> Result<Response, GuestError> {
-        let mut reauthorized = false;
-        loop {
-            let authorization = self.authorization().await?;
-            let request = self
-                .build_post_request(message, initialize_request, authorization.as_deref())
-                .await?;
-            let response = self.client.serve(request).await.map_err(http_error)?;
-            match self
-                .check_authorized(response, authorization.as_deref(), &mut reauthorized)
-                .await?
-            {
-                Some(response) => return Ok(response),
-                None => continue,
+        mirrored: &[(String, String)],
+        lifetime: Option<&RequestLifetime>,
+    ) -> Result<(Response, SessionIdentity), GuestError> {
+        let probe = matches!(
+            message,
+            JsonRpcMessage::Request(request) if request.method == "server/discover"
+        );
+        let after_probe = if probe {
+            self.after_probe.store(true, Ordering::Release);
+            false
+        } else {
+            initialize_request && self.after_probe.swap(false, Ordering::AcqRel)
+        };
+        self.authorized(after_probe, |authorization| {
+            let post =
+                self.build_post_request(message, initialize_request, mirrored, authorization)?;
+            if let Some(lifetime) = lifetime {
+                lifetime.check()?;
             }
-        }
+            Ok(post)
+        })
+        .await
     }
 
-    async fn get(&self, resume: Option<&str>) -> Result<Response, GuestError> {
+    async fn get(
+        &self,
+        resume: Option<(&str, u64)>,
+    ) -> Result<(Response, SessionIdentity), GuestError> {
+        self.authorized(false, |authorization| {
+            self.build_get_request(resume, authorization)
+        })
+        .await
+    }
+
+    async fn authorized(
+        &self,
+        after_probe: bool,
+        build: impl Fn(Option<&str>) -> Result<(Request, SessionIdentity), GuestError>,
+    ) -> Result<(Response, SessionIdentity), GuestError> {
         let mut reauthorized = false;
         loop {
             let authorization = self.authorization().await?;
-            let request = self
-                .build_get_request(resume, authorization.as_deref())
-                .await?;
+            self.ensure_open()?;
+            let (request, session) = build(authorization.as_deref())?;
             let response = self.client.serve(request).await.map_err(http_error)?;
-            match self
-                .check_authorized(response, authorization.as_deref(), &mut reauthorized)
+            if let Some(response) = self
+                .check_authorized(
+                    response,
+                    authorization.as_deref(),
+                    &mut reauthorized,
+                    after_probe,
+                )
                 .await?
             {
-                Some(response) => return Ok(response),
-                None => continue,
+                return Ok((response, session));
             }
         }
     }
@@ -276,6 +363,43 @@ impl HttpTransportInner {
         }
     }
 
+    fn reauthorizing(&self) -> std::sync::MutexGuard<'_, Reauthorizing> {
+        lock(&self.reauthorizing)
+    }
+
+    fn refresh(&self, refusal: &Refusal, after_probe: bool) -> Option<Refreshed> {
+        let authorizer = Arc::clone(self.authorizer.as_ref()?);
+        let mut reauthorizing = self.reauthorizing();
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some((last, refreshed)) = &reauthorizing.last
+            && last == refusal
+        {
+            let shared = matches!(*refreshed.borrow(), None | Some(Ok(true)));
+            if shared || after_probe {
+                return Some(refreshed.clone());
+            }
+        }
+        while reauthorizing.tasks.try_join_next().is_some() {}
+        let (outcome, refreshed) = tokio::sync::watch::channel(None);
+        let (rejected, challenge) = refusal.clone();
+        reauthorizing.tasks.spawn(async move {
+            let fresh = authorizer
+                .unauthorized(rejected.as_deref(), &challenge)
+                .await;
+            let _ = outcome.send(Some(fresh));
+        });
+        reauthorizing.last = Some((refusal.clone(), refreshed.clone()));
+        Some(refreshed)
+    }
+
+    fn refused(&self, refusal: Refusal) -> GuestError {
+        let (_, settled) = tokio::sync::watch::channel(Some(Ok(false)));
+        self.reauthorizing().last = Some((refusal.clone(), settled));
+        GuestError::Unauthorized(refusal.1)
+    }
+
     /// Pass a response through unless it is a 401. A 401 gets one chance at
     /// fresh credentials (`None`: replay the request); after that, or with
     /// nothing to refresh, it is [`GuestError::Unauthorized`].
@@ -284,6 +408,7 @@ impl HttpTransportInner {
         response: Response,
         sent: Option<&str>,
         reauthorized: &mut bool,
+        after_probe: bool,
     ) -> Result<Option<Response>, GuestError> {
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(Some(response));
@@ -291,52 +416,74 @@ impl HttpTransportInner {
         let challenge = header_value(response.headers(), WWW_AUTHENTICATE)
             .map(Challenge::parse)
             .unwrap_or_default();
-        if !*reauthorized
-            && let Some(authorizer) = &self.authorizer
-            && authorizer.unauthorized(sent, &challenge).await?
-        {
-            *reauthorized = true;
-            return Ok(None);
+        let refusal = (sent.map(str::to_owned), challenge);
+        if *reauthorized {
+            return Err(self.refused(refusal));
         }
-        Err(GuestError::Unauthorized(challenge))
+        let Some(mut refreshed) = self.refresh(&refusal, after_probe) else {
+            return Err(GuestError::Unauthorized(refusal.1));
+        };
+        let fresh = refreshed
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| GuestError::Disconnected)?;
+        match &*fresh {
+            Some(Ok(true)) => {
+                *reauthorized = true;
+                Ok(None)
+            }
+            Some(Err(error)) => Err(error.clone_for_fanout()),
+            _ => Err(GuestError::Unauthorized(refusal.1)),
+        }
     }
 
-    async fn build_post_request(
+    fn build_post_request(
         &self,
         message: &JsonRpcMessage,
         initialize_request: bool,
+        mirrored: &[(String, String)],
         authorization: Option<&str>,
-    ) -> Result<Request, GuestError> {
+    ) -> Result<(Request, SessionIdentity), GuestError> {
         let body = serde_json::to_vec(message)?;
-        let mut builder = Request::builder()
-            .method("POST")
-            .uri(self.endpoint.as_str())
-            .header(CONTENT_TYPE, MIME_APPLICATION_JSON);
-
-        if !initialize_request {
+        let mirrored_headers = mirrored
+            .iter()
+            .map(|(name, value)| (name.as_str(), Some(value.as_str())));
+        let mut builder = self.endpoint_request(
+            "POST",
+            std::iter::once((CONTENT_TYPE.as_str(), Some(MIME_APPLICATION_JSON)))
+                .chain(mirrored_headers),
+        );
+        let session = if mirrored.is_empty() {
             let lifecycle = self.lifecycle();
             let data = lifecycle.data().ok_or(GuestError::Disconnected)?;
-            if let Some(session_id) = &data.session_id {
-                builder = builder.header(HEADER_SESSION_ID, session_id);
+            if !initialize_request {
+                if data.lost && !is_initialized_notification(message) {
+                    return Err(GuestError::SessionExpired);
+                }
+                builder = with_headers(
+                    builder,
+                    [
+                        (HEADER_SESSION_ID, data.session.id.as_deref()),
+                        (HEADER_PROTOCOL_VERSION, data.negotiated_version.as_deref()),
+                    ],
+                );
             }
-            if let Some(version) = &data.negotiated_version {
-                builder = builder.header(HEADER_PROTOCOL_VERSION, version);
-            }
-        }
+            data.session.clone()
+        } else {
+            SessionIdentity::default()
+        };
 
+        let mut protected = vec![CONTENT_TYPE.as_str()];
+        protected.extend(SESSION_HEADERS);
+        protected.extend(mirrored.iter().map(|(name, _)| name.as_str()));
         builder = self.apply_default_headers(
             builder,
             Some("application/json, text/event-stream"),
             authorization,
-            &[
-                CONTENT_TYPE.as_str(),
-                HEADER_SESSION_ID,
-                HEADER_PROTOCOL_VERSION,
-                HEADER_LAST_EVENT_ID,
-            ],
+            &protected,
         );
 
-        builder.body(Body::from(body)).map_err(http_error)
+        Ok((builder.body(Body::from(body)).map_err(http_error)?, session))
     }
 
     async fn handle_post_response(
@@ -344,24 +491,25 @@ impl HttpTransportInner {
         response: Response,
         initialize_request: bool,
         deliver_inbound: bool,
-        generation: u64,
+        session: SessionIdentity,
     ) -> Result<(), GuestError> {
-        match self.capture_session_id(response.headers(), generation) {
-            Err(GuestError::SessionExpired) if !initialize_request => {}
-            result => result?,
+        let generation = session.generation;
+        let status = response.status();
+        if status.is_success() {
+            match self.capture_session_id(response.headers(), generation) {
+                Err(GuestError::SessionExpired) if !initialize_request => {}
+                result => result?,
+            }
         }
-
-        match response.status() {
+        match status {
             StatusCode::OK => {}
             StatusCode::ACCEPTED | StatusCode::NO_CONTENT => return Ok(()),
-            StatusCode::NOT_FOUND => {
-                self.clear_session_state(generation)?;
-                return Err(GuestError::SessionExpired);
-            }
             status => {
-                let body = collect_body_string(response).await;
-                if is_stale_session_rejection(status, body.as_deref()) {
-                    self.clear_session_state(generation)?;
+                let body = match status {
+                    StatusCode::NOT_FOUND => None,
+                    _ => collect_body_string(response).await,
+                };
+                if self.lost_session(status, body.as_deref(), &session)? {
                     return Err(GuestError::SessionExpired);
                 }
                 return Err(GuestError::Http(format!(
@@ -431,9 +579,7 @@ impl HttpTransportInner {
 
         let initialize = InitializeResult::deserialize(result)?;
         let mut lifecycle = self.current_lifecycle(generation)?;
-        if !lifecycle.session(HttpSessionEvent::Negotiated) {
-            return Err(GuestError::Disconnected);
-        }
+        lifecycle.advance(HttpSessionEvent::Negotiated)?;
         lifecycle
             .data_mut()
             .ok_or(GuestError::Disconnected)?
@@ -451,7 +597,7 @@ impl HttpTransportInner {
 
         if lifecycle
             .data()
-            .is_none_or(|data| data.session_id.is_none())
+            .is_none_or(|data| data.session.id.is_none())
         {
             return;
         }
@@ -483,8 +629,7 @@ impl HttpTransportInner {
                 break;
             }
 
-            let generation = self.session_generation.load(Ordering::Acquire);
-            let response = match self.get(None).await {
+            let (response, session) = match self.get(None).await {
                 Ok(response) => response,
                 Err(
                     error @ (GuestError::Unauthorized(_)
@@ -503,15 +648,15 @@ impl HttpTransportInner {
                 }
             };
 
-            if self
-                .capture_session_id(response.headers(), generation)
-                .is_err()
-            {
-                break;
-            }
-
             match response.status() {
                 StatusCode::OK => {
+                    let generation = session.generation;
+                    if self
+                        .capture_session_id(response.headers(), generation)
+                        .is_err()
+                    {
+                        break;
+                    }
                     if !self.lifecycle().sse(HttpSseEvent::Connected) {
                         break;
                     }
@@ -542,11 +687,17 @@ impl HttpTransportInner {
                     break;
                 }
                 StatusCode::NOT_FOUND => {
-                    let _ = self.clear_session_state(generation);
+                    let _ = self.lost_session(StatusCode::NOT_FOUND, None, &session);
                     break;
                 }
                 status => {
                     let body = collect_body_string(response).await;
+                    if !matches!(
+                        self.lost_session(status, body.as_deref(), &session),
+                        Ok(false)
+                    ) {
+                        break;
+                    }
                     tracing::warn!(
                         status = %status,
                         body = %body.unwrap_or_default(),
@@ -561,43 +712,44 @@ impl HttpTransportInner {
         }
     }
 
-    async fn build_get_request(
+    fn build_get_request(
         &self,
-        resume: Option<&str>,
+        resume: Option<(&str, u64)>,
         authorization: Option<&str>,
-    ) -> Result<Request, GuestError> {
-        let lifecycle = self.lifecycle();
+    ) -> Result<(Request, SessionIdentity), GuestError> {
+        let lifecycle = match resume {
+            Some((_, generation)) => self.current_lifecycle(generation)?,
+            None => self.lifecycle(),
+        };
         let data = lifecycle.data().ok_or(GuestError::Disconnected)?;
         let session_id = data
-            .session_id
-            .as_ref()
+            .session
+            .id
+            .as_deref()
             .ok_or_else(|| GuestError::Protocol("http session not initialized".to_string()))?;
 
-        let mut builder = Request::builder()
-            .method("GET")
-            .uri(self.endpoint.as_str())
-            .header(HEADER_SESSION_ID, session_id);
-
-        if let Some(version) = &data.negotiated_version {
-            builder = builder.header(HEADER_PROTOCOL_VERSION, version);
-        }
-
-        if let Some(last_event_id) = resume.or(data.last_event_id.as_deref()) {
-            builder = builder.header(HEADER_LAST_EVENT_ID, last_event_id);
-        }
-
-        builder = self.apply_default_headers(
+        let builder = self.endpoint_request(
+            "GET",
+            [
+                (HEADER_SESSION_ID, Some(session_id)),
+                (HEADER_PROTOCOL_VERSION, data.negotiated_version.as_deref()),
+                (
+                    HEADER_LAST_EVENT_ID,
+                    resume.map(|(id, _)| id).or(data.last_event_id.as_deref()),
+                ),
+            ],
+        );
+        let builder = self.apply_default_headers(
             builder,
             Some(MIME_TEXT_EVENT_STREAM),
             authorization,
-            &[
-                HEADER_SESSION_ID,
-                HEADER_PROTOCOL_VERSION,
-                HEADER_LAST_EVENT_ID,
-            ],
+            &SESSION_HEADERS,
         );
 
-        builder.body(Body::empty()).map_err(http_error)
+        Ok((
+            builder.body(Body::empty()).map_err(http_error)?,
+            data.session.clone(),
+        ))
     }
 
     /// Read a POST's SSE stream to its response. A connection that drops
@@ -663,15 +815,11 @@ impl HttpTransportInner {
                 () = tokio::time::sleep(delay) => {}
                 () = shutdown => return None,
             }
-            if self.closed.load(Ordering::Acquire)
-                || self.session_generation.load(Ordering::Acquire) != generation
-            {
-                return None;
-            }
-            let response = match self.get(Some(last_event_id)).await {
+            let (response, session) = match self.get(Some((last_event_id, generation))).await {
                 Ok(response) => response,
                 Err(
                     GuestError::Unauthorized(_)
+                    | GuestError::SessionExpired
                     | GuestError::Disconnected
                     | GuestError::Protocol(_),
                 ) => {
@@ -686,6 +834,16 @@ impl HttpTransportInner {
             if status == StatusCode::OK {
                 backoff.succeeded();
                 return Some(response);
+            }
+            let body = match status {
+                StatusCode::NOT_FOUND => None,
+                _ => collect_body_string(response).await,
+            };
+            if !matches!(
+                self.lost_session(status, body.as_deref(), &session),
+                Ok(false)
+            ) {
+                return None;
             }
             tracing::warn!(status = %status, "post sse resume rejected");
             if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
@@ -795,33 +953,47 @@ impl HttpTransportInner {
         let mut lifecycle = self.current_lifecycle(generation)?;
         if let Some(session_id) = header_value(headers, HEADER_SESSION_ID)
             && let Some(data) = lifecycle.data_mut()
+            && data.session.id.as_deref() != Some(session_id)
         {
-            data.session_id = Some(session_id.to_string());
+            data.session.id = Some(Arc::from(session_id));
         }
         Ok(())
     }
 
-    fn clear_session_state(&self, generation: u64) -> Result<(), GuestError> {
-        if let Some(data) = self.current_lifecycle(generation)?.data_mut() {
-            data.clear();
+    fn lost_session(
+        &self,
+        status: StatusCode,
+        body: Option<&str>,
+        session: &SessionIdentity,
+    ) -> Result<bool, GuestError> {
+        let lost = status == StatusCode::NOT_FOUND || is_stale_session_rejection(status, body);
+        if lost {
+            self.clear_session_state(session)?;
         }
+        Ok(lost)
+    }
+
+    fn clear_session_state(&self, session: &SessionIdentity) -> Result<(), GuestError> {
+        let mut lifecycle = self.lifecycle();
+        let data = lifecycle.data_mut().ok_or(GuestError::Disconnected)?;
+        if data.session != *session {
+            return Err(GuestError::SessionExpired);
+        }
+        data.clear();
+        self.link.session_lost();
         Ok(())
     }
 
-    async fn recover_session(self: &Arc<Self>, observed_generation: u64) -> Result<(), GuestError> {
+    async fn recover_session(self: &Arc<Self>) -> Result<(), GuestError> {
         let _recovery_guard = self.recovery_lock.lock().await;
 
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(GuestError::Disconnected);
-        }
+        self.ensure_open()?;
 
-        let generation = self.session_generation.load(Ordering::Acquire);
-        if generation != observed_generation
-            && self.lifecycle().data().is_some_and(|data| {
-                data.recovered_generation == Some(generation)
-                    && data.session_id.is_some()
-                    && data.negotiated_version.is_some()
-            })
+        if !self
+            .lifecycle()
+            .data()
+            .ok_or(GuestError::Disconnected)?
+            .lost
         {
             return Ok(());
         }
@@ -830,49 +1002,44 @@ impl HttpTransportInner {
             .lifecycle()
             .data()
             .and_then(|data| data.cached_initialize.clone())
+            .map(|initialize| self.reinitialize(initialize))
             .ok_or(GuestError::SessionExpired)?;
         let initialized_sent = {
             let mut lifecycle = self.lifecycle();
-            if self.closed.load(Ordering::Acquire) {
-                return Err(GuestError::Disconnected);
-            }
-            if !lifecycle.session(HttpSessionEvent::Recover) {
-                return Err(GuestError::Disconnected);
-            }
-            self.session_generation.fetch_add(1, Ordering::AcqRel);
-            lifecycle
-                .data_mut()
-                .ok_or(GuestError::Disconnected)?
-                .clear();
+            self.ensure_open()?;
+            lifecycle.advance(HttpSessionEvent::Recover)?;
+            let data = lifecycle.data_mut().ok_or(GuestError::Disconnected)?;
+            data.session.generation += 1;
+            data.clear();
+            self.link.session_lost();
             lifecycle.initialized()
         };
 
         self.stop_sse_task().await;
 
-        self.send_message_once(&initialize_message, false).await?;
-        self.wait_for_session_ready(Duration::from_secs(10)).await?;
-
-        if initialized_sent {
-            let initialized = JsonRpcMessage::Notification(JsonRpcRequest::notification(
-                "notifications/initialized",
-                None,
-            ));
-            self.send_message_once(&initialized, true).await?;
-            if !self.lifecycle().session(HttpSessionEvent::Initialized) {
-                return Err(GuestError::Disconnected);
+        tokio::time::timeout(RECOVERY_DEADLINE, async {
+            self.send_message_once(&initialize_message, false, None)
+                .await?;
+            self.wait_for_session_ready().await?;
+            if initialized_sent {
+                let initialized = JsonRpcMessage::Notification(JsonRpcRequest::notification(
+                    "notifications/initialized",
+                    None,
+                ));
+                self.send_message_once(&initialized, true, None).await?;
+                self.lifecycle().advance(HttpSessionEvent::Initialized)?;
             }
-        }
+            Ok::<(), GuestError>(())
+        })
+        .await
+        .map_err(|_| GuestError::Timeout(RECOVERY_DEADLINE))??;
 
         {
             let mut lifecycle = self.lifecycle();
-            if !lifecycle.session(HttpSessionEvent::Restored) {
-                return Err(GuestError::Disconnected);
-            }
-            let generation = self.session_generation.fetch_add(1, Ordering::AcqRel) + 1;
-            lifecycle
-                .data_mut()
-                .ok_or(GuestError::Disconnected)?
-                .recovered_generation = Some(generation);
+            lifecycle.advance(HttpSessionEvent::Restored)?;
+            let data = lifecycle.data_mut().ok_or(GuestError::Disconnected)?;
+            data.session.generation += 1;
+            data.lost = false;
         }
         if initialized_sent {
             self.ensure_sse_task().await;
@@ -880,51 +1047,56 @@ impl HttpTransportInner {
         Ok(())
     }
 
-    async fn wait_for_session_ready(&self, timeout: Duration) -> Result<(), GuestError> {
-        tokio::time::timeout(timeout, async {
-            loop {
-                let ready = self.initialize_ready.notified();
-                tokio::pin!(ready);
-                ready.as_mut().enable();
-                if self.has_active_session().await {
-                    break;
+    fn reinitialize(&self, mut initialize: JsonRpcMessage) -> JsonRpcMessage {
+        if let JsonRpcMessage::Request(request) = &mut initialize
+            && let Some(Value::Object(params)) = &mut request.params
+            && let Some(hook) = self.link.request_meta()
+        {
+            match hook("initialize") {
+                Some(fresh) if !fresh.is_empty() => {
+                    params.insert("_meta".to_owned(), Value::Object(fresh));
                 }
-                if self.closed.load(Ordering::Acquire) {
-                    return Err(GuestError::Disconnected);
+                _ => {
+                    params.remove("_meta");
                 }
-                ready.await;
             }
-            Ok(())
-        })
-        .await
-        .map_err(|_| GuestError::Timeout(timeout))??;
+        }
+        initialize
+    }
 
-        Ok(())
+    async fn wait_for_session_ready(&self) -> Result<(), GuestError> {
+        loop {
+            let ready = self.initialize_ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if self.has_active_session().await {
+                return Ok(());
+            }
+            self.ensure_open()?;
+            ready.await;
+        }
     }
 
     async fn has_active_session(&self) -> bool {
         self.lifecycle()
             .data()
-            .is_some_and(|data| data.session_id.is_some() && data.negotiated_version.is_some())
+            .is_some_and(|data| data.session.id.is_some() && data.negotiated_version.is_some())
     }
 
     async fn stop_sse_task(&self) {
         let handle = {
             let mut lifecycle = self.lifecycle();
-            let handle = lifecycle.stream().and_then(|stream| stream.task.take());
+            let handle = lifecycle.take_stream_task();
             lifecycle.sse(HttpSseEvent::Stop);
             handle
         };
-        if let Some(handle) = handle {
-            handle.abort();
-            let _ = handle.await;
-        }
+        abort_and_join(handle).await;
     }
 
     async fn close_tasks(&self) {
         let (task, mut streams) = {
             let mut lifecycle = self.lifecycle();
-            let task = lifecycle.stream().and_then(|stream| stream.task.take());
+            let task = lifecycle.take_stream_task();
             let streams = lifecycle
                 .data_mut()
                 .map(|data| std::mem::take(&mut data.streams));
@@ -933,10 +1105,9 @@ impl HttpTransportInner {
         };
         self.shutdown_notify.notify_waiters();
         self.initialize_ready.notify_waiters();
-        if let Some(task) = task {
-            task.abort();
-            let _ = task.await;
-        }
+        let mut refreshing = std::mem::take(&mut self.reauthorizing().tasks);
+        refreshing.shutdown().await;
+        abort_and_join(task).await;
         if let Some(streams) = streams.as_mut() {
             streams.shutdown().await;
         }
@@ -950,32 +1121,26 @@ impl HttpTransportInner {
             let lifecycle = self.lifecycle();
             lifecycle
                 .data()
-                .map(|data| (data.session_id.clone(), data.negotiated_version.clone()))
+                .map(|data| (data.session.id.clone(), data.negotiated_version.clone()))
                 .unwrap_or_default()
         };
 
         self.close_tasks().await;
 
         if let Some(session_id) = session_id {
-            let mut builder = Request::builder()
-                .method("DELETE")
-                .uri(self.endpoint.as_str())
-                .header(HEADER_SESSION_ID, session_id);
-
-            if let Some(version) = protocol_version {
-                builder = builder.header(HEADER_PROTOCOL_VERSION, version);
-            }
-
+            let builder = self.endpoint_request(
+                "DELETE",
+                [
+                    (HEADER_SESSION_ID, Some(session_id.as_ref())),
+                    (HEADER_PROTOCOL_VERSION, protocol_version.as_deref()),
+                ],
+            );
             let authorization = self.authorization().await.ok().flatten();
-            builder = self.apply_default_headers(
+            let builder = self.apply_default_headers(
                 builder,
                 None,
                 authorization.as_deref(),
-                &[
-                    HEADER_SESSION_ID,
-                    HEADER_PROTOCOL_VERSION,
-                    HEADER_LAST_EVENT_ID,
-                ],
+                &SESSION_HEADERS,
             );
 
             if let Ok(request) = builder.body(Body::empty()) {
@@ -1041,10 +1206,29 @@ impl HttpTransportInner {
     }
 }
 
+impl HttpTransport {
+    fn send_with<'a>(
+        &'a self,
+        message: JsonRpcMessage,
+        lifetime: Option<&'a RequestLifetime>,
+    ) -> TransportFuture<'a, ()> {
+        let inner = Arc::clone(&self.inner);
+        let exchange = inner.register(&message);
+        Box::pin(inner.send_message(message, exchange, lifetime))
+    }
+}
+
 impl MessageTransport for HttpTransport {
     fn send<'a>(&'a self, message: JsonRpcMessage) -> TransportFuture<'a, ()> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.send_message(message).await })
+        self.send_with(message, None)
+    }
+
+    fn send_request<'a>(
+        &'a self,
+        request: JsonRpcRequest,
+        lifetime: &'a RequestLifetime,
+    ) -> TransportFuture<'a, ()> {
+        self.send_with(JsonRpcMessage::Request(request), Some(lifetime))
     }
 
     fn recv<'a>(&'a self) -> TransportFuture<'a, JsonRpcMessage> {

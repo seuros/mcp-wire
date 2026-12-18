@@ -4,19 +4,19 @@ use super::*;
 use crate::handler::NoopClientHandler;
 use crate::runtime::{ConnectionOptions, connect_with_transport};
 use crate::transport::TransportFuture;
+use crate::transport::test_support::Inbox;
+use crate::transport::test_support::reencode;
 use mcp_host::prelude::{ExecutionContext, Server, ToolError, ToolOutput};
 use mcp_host::protocol::types::{TaskSupport, ToolExecution};
 use mcp_host::registry::tools::{Tool, ToolFuture};
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;
-use tokio::sync::Mutex;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 struct HostTransport {
     server: Server,
-    incoming: Mutex<mpsc::Receiver<crate::protocol::JsonRpcMessage>>,
-    responses: mpsc::Sender<crate::protocol::JsonRpcMessage>,
+    inbox: Inbox,
 }
 
 struct EchoTool(Arc<AtomicUsize>);
@@ -60,12 +60,10 @@ impl HostTransport {
             .build();
         let calls = Arc::new(AtomicUsize::new(0));
         server.tool_registry().register(EchoTool(calls.clone()))?;
-        let (responses, incoming) = mpsc::channel(8);
         Ok((
             Arc::new(Self {
                 server,
-                incoming: Mutex::new(incoming),
-                responses,
+                inbox: Inbox::new(),
             }),
             calls,
         ))
@@ -76,8 +74,7 @@ impl MessageTransport for HostTransport {
     fn send<'a>(&'a self, message: crate::protocol::JsonRpcMessage) -> TransportFuture<'a, ()> {
         Box::pin(async move {
             // Exercise owned wire decoding, not just shared Rust type identity.
-            let message = serde_json::from_slice(&serde_json::to_vec(&message)?)?;
-            let request = match message {
+            let request = match reencode(&message)? {
                 crate::protocol::JsonRpcMessage::Request(request)
                 | crate::protocol::JsonRpcMessage::Notification(request) => request,
                 crate::protocol::JsonRpcMessage::Response(_) => {
@@ -85,25 +82,14 @@ impl MessageTransport for HostTransport {
                 }
             };
             if let Some(response) = self.server.handle_request("guest", request).await {
-                let message = serde_json::from_slice(&serde_json::to_vec(&response)?)?;
-                self.responses
-                    .send(message)
-                    .await
-                    .map_err(|_| GuestError::Disconnected)?;
+                self.inbox.push(reencode(&response)?);
             }
             Ok(())
         })
     }
 
     fn recv<'a>(&'a self) -> TransportFuture<'a, crate::protocol::JsonRpcMessage> {
-        Box::pin(async move {
-            self.incoming
-                .lock()
-                .await
-                .recv()
-                .await
-                .ok_or(GuestError::Disconnected)
-        })
+        self.inbox.recv()
     }
 
     fn shutdown<'a>(&'a self) -> TransportFuture<'a, ()> {
@@ -124,6 +110,7 @@ async fn host_schema_validation_and_task_results_round_trip_through_guest() -> T
             capabilities: crate::protocol::ClientCapabilities::default(),
             handler: Arc::new(NoopClientHandler),
             default_timeout: Duration::from_secs(5),
+            protocol: Default::default(),
         },
     )
     .await?;

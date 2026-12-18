@@ -46,3 +46,39 @@ fn displays_the_error() {
     assert_eq!(challenge.to_string(), "invalid_token");
     assert_eq!(Challenge::default().to_string(), "authorization required");
 }
+
+fn parsed_in_time(header: &str) -> Option<Challenge> {
+    let header = header.to_owned();
+    let (done, parsed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(Challenge::parse(&header));
+    });
+    parsed.recv_timeout(std::time::Duration::from_secs(2)).ok()
+}
+
+#[test]
+fn padded_token68_challenges_are_read_past() {
+    let headers = [
+        "Negotiate dGVzdA==",
+        "Negotiate dGVzdA==, Bearer scope=\"mcp\"",
+        "Bearer scope=\"mcp\", NTLM TlRMTVNTUAABAAAAB4IIog==",
+        "Basic realm=\"x\", Negotiate YQ=, Bearer error=\"invalid_token\", scope=mcp",
+        "Negotiate ===, Bearer scope=mcp",
+    ];
+    for header in headers {
+        assert!(parsed_in_time(header).is_some(), "{header}");
+    }
+    let challenge = parsed_in_time(headers[1]).unwrap();
+    assert_eq!(challenge.scope.as_deref(), Some("mcp"));
+    let challenge = parsed_in_time(headers[3]).unwrap();
+    assert_eq!(challenge.error.as_deref(), Some("invalid_token"));
+    assert_eq!(challenge.scope.as_deref(), Some("mcp"));
+
+    let longest = headers.join(", ");
+    for end in (0..=longest.len()).filter(|end| longest.is_char_boundary(*end)) {
+        for start in [0, end / 2] {
+            let cut = &longest[start..end];
+            assert!(parsed_in_time(cut).is_some(), "{cut:?}");
+        }
+    }
+}

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -23,13 +24,21 @@ use crate::transport::http::describe_error;
 const MIME_JSON: &str = "application/json";
 const MIME_FORM: &str = "application/x-www-form-urlencoded";
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The HTTP client behind every OAuth request.
 #[derive(Clone)]
-pub(crate) struct Fetcher(Arc<HttpClient>);
+pub(crate) struct Fetcher {
+    client: Arc<HttpClient>,
+    timeout: Duration,
+}
 
 impl Default for Fetcher {
     fn default() -> Self {
-        Self(Arc::new(EasyHttpWebClient::default().boxed()))
+        Self {
+            client: Arc::new(EasyHttpWebClient::default().boxed()),
+            timeout: REQUEST_TIMEOUT,
+        }
     }
 }
 
@@ -47,7 +56,16 @@ pub(crate) struct Reply {
 impl Fetcher {
     #[cfg(test)]
     pub(crate) fn with_client(client: HttpClient) -> Self {
-        Self(Arc::new(client))
+        Self {
+            client: Arc::new(client),
+            timeout: REQUEST_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// GET a JSON document. Anything but a 2xx is `None`: metadata is
@@ -56,10 +74,7 @@ impl Fetcher {
         &self,
         url: &Url,
     ) -> Result<Option<T>, OAuthError> {
-        let request = Request::builder()
-            .method("GET")
-            .uri(url.as_str())
-            .header(ACCEPT, MIME_JSON)
+        let request = json_request("GET", url)
             .body(Body::empty())
             .map_err(http_error)?;
         let reply = self.send(request).await?;
@@ -76,16 +91,8 @@ impl Fetcher {
         url: &Url,
         body: &serde_json::Value,
     ) -> Result<Reply, OAuthError> {
-        let request = Request::builder()
-            .method("POST")
-            .uri(url.as_str())
-            .header(ACCEPT, MIME_JSON)
-            .header(CONTENT_TYPE, MIME_JSON)
-            .body(Body::from(
-                serde_json::to_vec(body).map_err(|e| invalid(url, &e))?,
-            ))
-            .map_err(http_error)?;
-        self.send(request).await
+        let body = serde_json::to_vec(body).map_err(|e| invalid(url, &e))?;
+        self.post(url, MIME_JSON, None, body).await
     }
 
     pub(crate) async fn post_form(
@@ -97,29 +104,48 @@ impl Fetcher {
         let body = form_urlencoded::Serializer::new(String::new())
             .extend_pairs(form)
             .finish();
-        let mut builder = Request::builder()
-            .method("POST")
-            .uri(url.as_str())
-            .header(ACCEPT, MIME_JSON)
-            .header(CONTENT_TYPE, MIME_FORM);
-        if let Some((id, secret)) = basic {
-            builder = builder.header(AUTHORIZATION, basic_authorization(id, secret));
+        let basic = basic.map(|(id, secret)| basic_authorization(id, secret));
+        self.post(url, MIME_FORM, basic, body).await
+    }
+
+    async fn post(
+        &self,
+        url: &Url,
+        content_type: &str,
+        authorization: Option<String>,
+        body: impl Into<Body>,
+    ) -> Result<Reply, OAuthError> {
+        let mut builder = json_request("POST", url).header(CONTENT_TYPE, content_type);
+        if let Some(authorization) = authorization {
+            builder = builder.header(AUTHORIZATION, authorization);
         }
-        let request = builder.body(Body::from(body)).map_err(http_error)?;
+        let request = builder.body(body.into()).map_err(http_error)?;
         self.send(request).await
     }
 
     async fn send(&self, request: Request) -> Result<Reply, OAuthError> {
-        let response = self.0.serve(request).await.map_err(http_error)?;
-        let status = response.status();
-        let body = response
-            .into_body()
-            .collect()
+        let exchange = async {
+            let response = self.client.serve(request).await.map_err(http_error)?;
+            let status = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(http_error)?
+                .to_bytes();
+            Ok(Reply { status, body })
+        };
+        tokio::time::timeout(self.timeout, exchange)
             .await
-            .map_err(http_error)?
-            .to_bytes();
-        Ok(Reply { status, body })
+            .map_err(|_| OAuthError::Http(format!("no answer within {:?}", self.timeout)))?
     }
+}
+
+fn json_request(method: &str, url: &Url) -> rama::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(url.as_str())
+        .header(ACCEPT, MIME_JSON)
 }
 
 /// RFC 6749 §2.3.1: both halves are form-encoded before joining.

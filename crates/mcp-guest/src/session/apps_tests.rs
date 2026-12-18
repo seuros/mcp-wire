@@ -6,18 +6,18 @@ use crate::handler::NoopClientHandler;
 use crate::protocol::ClientCapabilities;
 use crate::protocol::Implementation;
 use crate::protocol::JsonRpcMessage;
-use crate::protocol::JsonRpcResponse;
 use crate::protocol::UiResourceMeta;
 use crate::protocol::apps;
 use crate::runtime::ConnectionOptions;
 use crate::runtime::connect_with_transport;
 use crate::transport::TransportFuture;
+use crate::transport::test_support::Inbox;
+use crate::transport::test_support::closed;
 
 const URI: &str = "ui://example/view";
 
 struct AppsTransport {
-    incoming_tx: mpsc::UnboundedSender<JsonRpcMessage>,
-    incoming_rx: Mutex<mpsc::UnboundedReceiver<JsonRpcMessage>>,
+    inbox: Inbox,
     sent: Mutex<Vec<JsonRpcMessage>>,
     read_result: Value,
     listed_resources: Vec<Value>,
@@ -25,10 +25,8 @@ struct AppsTransport {
 
 impl AppsTransport {
     fn new(read_result: Value, listed_resources: Vec<Value>) -> Arc<Self> {
-        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         Arc::new(Self {
-            incoming_tx,
-            incoming_rx: Mutex::new(incoming_rx),
+            inbox: Inbox::new(),
             sent: Mutex::new(Vec::new()),
             read_result,
             listed_resources,
@@ -48,6 +46,7 @@ impl AppsTransport {
                 capabilities,
                 handler: Arc::new(NoopClientHandler),
                 default_timeout: Duration::from_secs(5),
+                protocol: Default::default(),
             },
         )
         .await
@@ -97,11 +96,7 @@ impl MessageTransport for AppsTransport {
                     }
                     method => return Err(GuestError::MethodNotSupported(method.to_string())),
                 };
-                self.incoming_tx
-                    .send(JsonRpcMessage::Response(JsonRpcResponse::success(
-                        id, result,
-                    )))
-                    .map_err(|_| GuestError::Disconnected)?;
+                self.inbox.answer(id, result);
             }
             self.sent.lock().await.push(message);
             Ok(())
@@ -109,18 +104,11 @@ impl MessageTransport for AppsTransport {
     }
 
     fn recv<'a>(&'a self) -> TransportFuture<'a, JsonRpcMessage> {
-        Box::pin(async move {
-            self.incoming_rx
-                .lock()
-                .await
-                .recv()
-                .await
-                .ok_or(GuestError::Disconnected)
-        })
+        self.inbox.recv()
     }
 
     fn shutdown<'a>(&'a self) -> TransportFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        closed()
     }
 }
 

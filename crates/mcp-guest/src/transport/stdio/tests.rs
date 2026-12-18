@@ -206,3 +206,173 @@ async fn force_shutdown_is_idempotent() {
 
     assert!(transport.reaped.load(Ordering::Acquire));
 }
+
+/// MOCKED: an awk server that speaks only `initialize` and starts reading late.
+#[tokio::test]
+async fn a_server_reading_the_probe_slowly_still_connects_through_initialize() {
+    let script = r#"sleep 1; exec awk '
+        BEGIN {
+            r = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{"
+            r = r "\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},"
+            r = r "\"serverInfo\":{\"name\":\"slow\",\"version\":\"1\"}}}"
+        }
+        /"method":"server\/discover"/ {
+            print "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32601,\"message\":\"no\"}}"
+            fflush()
+        }
+        /"method":"initialize"/ {
+            print r
+            fflush()
+        }'"#;
+    let args = vec!["-c".to_string(), script.to_string()];
+    let child = StdioChild::spawn("/bin/sh", &args, &HashMap::new(), None).expect("spawn fixture");
+    let transport = StdioTransport::new(
+        child,
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+        Duration::from_secs(1),
+    );
+    let padding = serde_json::json!("x".repeat(512 * 1024));
+    let options = crate::runtime::ConnectionOptions {
+        client_info: crate::protocol::Implementation::new("guest", "1"),
+        capabilities: crate::protocol::ClientCapabilities {
+            experimental: Some([("com.example/padding".to_owned(), padding)].into()),
+            ..crate::protocol::ClientCapabilities::default()
+        },
+        handler: Arc::new(crate::handler::NoopClientHandler),
+        default_timeout: Duration::from_secs(3),
+        protocol: crate::runtime::ProtocolOptions::default(),
+    };
+
+    let session = crate::runtime::connect_with_transport(transport, options)
+        .await
+        .expect("a stateful server connects");
+    assert!(!session.is_stateless());
+    assert_eq!(session.server_info().name(), "slow");
+    let _ = session.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_frame_still_unwritten_when_connect_times_out_fails_the_connect() {
+    let args = vec!["-c".to_string(), "exec sleep 60".to_string()];
+    let child = StdioChild::spawn("/bin/sh", &args, &HashMap::new(), None).expect("spawn fixture");
+    let transport = StdioTransport::new(
+        child,
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        Duration::from_secs(1),
+    );
+    let padding = serde_json::json!("x".repeat(512 * 1024));
+    let options = crate::runtime::ConnectionOptions {
+        client_info: crate::protocol::Implementation::new("guest", "1"),
+        capabilities: crate::protocol::ClientCapabilities {
+            experimental: Some([("com.example/padding".to_owned(), padding)].into()),
+            ..crate::protocol::ClientCapabilities::default()
+        },
+        handler: Arc::new(crate::handler::NoopClientHandler),
+        default_timeout: Duration::from_millis(400),
+        protocol: crate::runtime::ProtocolOptions::default(),
+    };
+
+    let started = tokio::time::Instant::now();
+    let failed = crate::runtime::connect_with_transport(transport.clone(), options).await;
+    std::assert_matches!(failed.err(), Some(GuestError::Timeout(_)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    for _ in 0..200 {
+        if transport.reaped.load(Ordering::Acquire) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the child outlived the failed connect");
+}
+
+#[tokio::test]
+async fn the_stdio_writer_skips_timed_out_and_dropped_calls() -> Result<(), GuestError> {
+    let script = r#"exec awk '
+        /"method":"initialize"/ {
+            print "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"," \
+                "\"capabilities\":{},\"serverInfo\":{\"name\":\"writer\",\"version\":\"1\"}}}"
+            fflush()
+        }
+        /"method":"tools\/call"/ { calls++ }
+        /"method":"ping"/ {
+            print "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"calls\":" calls+0 "}}"
+            fflush()
+        }'"#;
+    let args = ["-c".to_owned(), script.to_owned()];
+    let child = StdioChild::spawn("/bin/sh", &args, &HashMap::new(), None)?;
+    let transport = transport_for_test(child);
+    let mut options = crate::stateless::test_host::options(crate::handler::NoopClientHandler);
+    options.protocol.sessions_only = true;
+    let session = crate::runtime::connect_with_transport(transport.clone(), options).await?;
+    let writer = transport.writer.lock().await;
+    let call = || session.call_tool("create_item", None);
+    assert!(timeout(Duration::from_millis(30), call()).await.is_err());
+    let limit = Some(Duration::from_millis(30));
+    let params = Some(serde_json::json!({"name": "create_item"}));
+    let timed = session.request_value_with_timeout("tools/call", params, limit);
+    std::assert_matches!(timed.await, Err(GuestError::Timeout(_)));
+    drop(writer);
+    let result = session.request_value("ping", None).await?;
+    assert_eq!(result["calls"], 0);
+    session.disconnect().await
+}
+
+#[tokio::test]
+async fn a_frame_is_written_whole_or_the_transport_is_broken() {
+    let request = |id: i64, method: &str, padding: usize| {
+        JsonRpcMessage::Request(crate::protocol::JsonRpcRequest::new(
+            serde_json::json!(id),
+            method,
+            Some(serde_json::json!({"padding": "x".repeat(padding)})),
+        ))
+    };
+    let args = vec!["-c".to_string(), "sleep 0.5; exec cat".to_string()];
+    let child = StdioChild::spawn("/bin/sh", &args, &HashMap::new(), None).expect("spawn fixture");
+    let transport = transport_for_test(child);
+    let reader = Arc::clone(&transport);
+    let echoed = tokio::spawn(async move {
+        let mut echoed = Vec::new();
+        for _ in 0..2 {
+            if let Ok(JsonRpcMessage::Request(request)) = reader.recv().await {
+                echoed.push((request.id, request.method));
+            }
+        }
+        echoed
+    });
+    let abandoned = request(0, "server/discover", 1024 * 1024);
+    let gave_up = tokio::time::timeout(Duration::from_millis(100), transport.send(abandoned)).await;
+    assert!(
+        gave_up.is_err(),
+        "the child reads nothing yet, so the frame cannot fit the pipe"
+    );
+    transport
+        .send(request(1, "initialize", 0))
+        .await
+        .expect("the next frame follows the whole one");
+    assert_eq!(
+        echoed.await.expect("reader"),
+        [
+            (Some(serde_json::json!(0)), "server/discover".to_owned()),
+            (Some(serde_json::json!(1)), "initialize".to_owned()),
+        ]
+    );
+    transport.force_shutdown().await.expect("shutdown");
+
+    let args = vec!["-c".to_string(), "exec sleep 60".to_string()];
+    let child = StdioChild::spawn("/bin/sh", &args, &HashMap::new(), None).expect("spawn fixture");
+    let transport = StdioTransport::new(
+        child,
+        Duration::from_millis(50),
+        Duration::from_millis(20),
+        Duration::from_secs(1),
+    );
+    let cut = transport
+        .send(request(0, "server/discover", 4 * 1024 * 1024))
+        .await;
+    std::assert_matches!(cut, Err(GuestError::Timeout(_)));
+    let appended = transport.send(request(1, "initialize", 0)).await;
+    std::assert_matches!(appended, Err(GuestError::Disconnected));
+    transport.force_shutdown().await.expect("shutdown");
+}

@@ -26,6 +26,7 @@ pub use authorizer::LockFuture;
 pub use authorizer::OAuthAuthorizer;
 pub use authorizer::StoreLock;
 pub use authorizer::TokenStore;
+pub use client::ApplicationType;
 pub use client::ClientCredentials;
 pub use client::ClientRegistration;
 pub use client::OAuthClient;

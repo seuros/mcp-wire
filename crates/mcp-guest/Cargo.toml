@@ -23,7 +23,6 @@ stdio = []
 # the `tls-*` features, or a provider the application already compiles into
 # rama (installed as rustls' process default).
 http = [
-    "dep:chrono-machines",
     "dep:rand",
     "dep:tokio-stream",
     "dep:url",
@@ -39,7 +38,7 @@ tls-aws-lc = ["http", "rama/rustls", "rama/aws-lc"]
 
 [dependencies]
 base64 = { workspace = true }
-chrono-machines = { workspace = true, optional = true }
+chrono-machines = { workspace = true }
 mcp-wire.workspace = true
 rand = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
@@ -55,7 +54,8 @@ tokio-stream = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
-mcp-host = { version = "0.34", default-features = false, features = ["stdio", "macros"] }
+mcp-host = { version = "0.40", default-features = false, features = ["stdio", "http", "macros"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints.clippy]
 expect_used = "deny"

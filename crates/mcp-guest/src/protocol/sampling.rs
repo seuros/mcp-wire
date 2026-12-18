@@ -102,6 +102,19 @@ pub struct CreateMessageResult {
 }
 
 impl CreateMessageResult {
+    pub(crate) fn into_value(self) -> Result<Value, serde_json::Error> {
+        let content = self
+            .content
+            .into_value(SamplingMessageContentBlock::into_value)?;
+        Ok(super::object([
+            ("role", Some(serde_json::to_value(self.role)?)),
+            ("content", Some(content)),
+            ("model", Some(Value::String(self.model))),
+            ("stopReason", self.stop_reason.map(Value::String)),
+            ("_meta", self.meta),
+        ]))
+    }
+
     pub const STOP_REASON_END_TURN: &'static str = "endTurn";
     pub const STOP_REASON_STOP_SEQUENCE: &'static str = "stopSequence";
     pub const STOP_REASON_MAX_TOKENS: &'static str = "maxTokens";
@@ -143,6 +156,16 @@ where
 }
 
 impl<T> TaskOrResult<T> {
+    pub(crate) fn into_value(
+        self,
+        result: impl FnOnce(T) -> Result<Value, serde_json::Error>,
+    ) -> Result<Value, serde_json::Error> {
+        match self {
+            Self::Result(value) => result(value),
+            Self::Task(created) => Ok(super::object([("task", Some(created.task.into_value()))])),
+        }
+    }
+
     pub fn as_result(&self) -> Option<&T> {
         match self {
             Self::Result(value) => Some(value),

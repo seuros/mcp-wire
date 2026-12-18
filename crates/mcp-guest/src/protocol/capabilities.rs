@@ -25,6 +25,20 @@ pub struct Icon {
     pub theme: Option<IconTheme>,
 }
 
+impl Icon {
+    pub(crate) fn into_value(self) -> Result<Value, serde_json::Error> {
+        let sizes = self
+            .sizes
+            .map(|sizes| sizes.into_iter().map(Value::String).collect());
+        Ok(super::object([
+            ("src", Some(Value::String(self.src))),
+            ("mimeType", self.mime_type.map(Value::String)),
+            ("sizes", sizes.map(Value::Array)),
+            ("theme", self.theme.map(serde_json::to_value).transpose()?),
+        ]))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RootsCapability {

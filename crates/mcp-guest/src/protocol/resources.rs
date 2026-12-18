@@ -1,5 +1,7 @@
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Map;
+use serde_json::Value;
 
 use super::Meta;
 use super::capabilities::Icon;
@@ -35,6 +37,19 @@ pub enum ResourceContents {
 }
 
 impl ResourceContents {
+    pub(crate) fn into_value(self) -> Value {
+        let (uri, mime_type, body, meta) = match self {
+            Self::Text(text) => (text.uri, text.mime_type, ("text", text.text), text.meta),
+            Self::Blob(blob) => (blob.uri, blob.mime_type, ("blob", blob.blob), blob.meta),
+        };
+        super::object([
+            ("uri", Some(Value::String(uri))),
+            ("mimeType", mime_type.map(Value::String)),
+            (body.0, Some(Value::String(body.1))),
+            ("_meta", meta),
+        ])
+    }
+
     pub fn uri(&self) -> &str {
         match self {
             Self::Text(contents) => &contents.uri,
@@ -140,6 +155,17 @@ pub struct ReadResourceRequestParams {
     pub uri: String,
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
+}
+
+impl ReadResourceRequestParams {
+    pub(crate) fn into_value(self) -> Value {
+        let mut object = Map::new();
+        object.insert("uri".to_owned(), Value::String(self.uri));
+        if let Some(meta) = self.meta {
+            object.insert("_meta".to_owned(), meta);
+        }
+        Value::Object(object)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

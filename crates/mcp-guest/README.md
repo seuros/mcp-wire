@@ -74,6 +74,51 @@ leave superseded MCP server generations running.
 Use `.shutdown_timeout(duration)` on the stdio connection builder to bound transport
 shutdown for a server with a known termination budget.
 
+### Protocol
+
+`connect()` asks the server for `server/discover` first. A server that answers
+with MCP 2026-07-28 is used statelessly: no `initialize`, no session id, every
+request carries its own `_meta`. Any other server gets the stateful protocol,
+`initialize` (2025-11-25), as before. `session.is_stateless()` tells which; the
+calls are the same.
+
+- The probe takes at most a quarter of the request timeout, 3 s at most; the
+  rest is left to `initialize`. `.sessions_only()` skips it, for a server whose
+  features need a session.
+- A `tools/call`, `prompts/get` or `resources/read` result asking for input is
+  answered through the `ClientHandler` and the request retried, at most 64
+  times: `create_elicitation`, `create_message`, `list_roots`, and
+  `on_custom_request` for an extension's request, which the client must have
+  declared in `extensions` or `experimental` under the method or a prefix of it
+  ending at a `/`. A stateless server's own requests are refused.
+- A URL elicitation's `elicitation_id` is `None` on a stateless connection,
+  which has no such id; a stateful one must send it.
+- List changes and resource updates come from a `subscriptions/listen` stream,
+  reopened when it ends; `.enable_sse_stream(false)` leaves it closed.
+  `subscribe_resource` returns once the server acknowledged the URI and fails
+  when it does not, or when there is no stream.
+- A list is cached while that stream reports its changes, for the `ttlMs` the
+  server gave it. Without a valid cache a view read by `read_ui_resource` gets no
+  listing metadata.
+- A connection serves one principal: the authorizer refreshes that principal's
+  token, and switching account means connecting again.
+- `set_logging_level` needs no request of its own. Over HTTP a client
+  notification has nowhere to go: `notify` returns `MethodNotSupported`.
+- Over HTTP, a tool argument its schema marks `x-mcp-header` is mirrored into
+  `Mcp-Param-*` from a cached listing, or from a fresh one after the call was
+  refused for that header: HTTP 400, its own id, -32020. A tool whose
+  annotations conflict is left out of `tools/list`.
+- A server over its request limit answers an error that `is_retryable()`, with
+  its `Retry-After` in `retry_after()`.
+- The tasks extension is not declared on a stateless connection: use
+  `.sessions_only()` for a server whose tools need tasks.
+- `.request_meta(|method| ..)` adds `_meta` entries to every request on either
+  protocol, discovery and `initialize` included. It is asked once per call or
+  list, whatever the pages or input rounds that takes. A request's own `_meta`
+  wins over its entries, the client's keys over both. A cached list is kept per
+  answer, and the listen stream reopens when the answer for
+  `subscriptions/listen` changes, which is checked at each request.
+
 ### Telemetry
 
 Requests emit `mcp.guest.request` spans through the application's existing

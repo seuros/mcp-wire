@@ -97,7 +97,7 @@ fn split_challenges(header: &str) -> Vec<Segment<'_>> {
             rest = remaining;
         } else {
             out.push((Some(token), Vec::new()));
-            rest = after;
+            rest = after.trim_start_matches('=');
         }
     }
     out

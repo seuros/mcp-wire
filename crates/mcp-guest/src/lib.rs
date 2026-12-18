@@ -1,14 +1,17 @@
 #![doc = include_str!("../README.md")]
 
 pub mod auth;
+mod backoff;
 pub mod connect;
 pub mod error;
 pub mod handler;
+mod lock;
 #[cfg(feature = "oauth")]
 pub mod oauth;
 pub mod protocol;
 pub mod runtime;
 pub mod session;
+mod stateless;
 pub mod transport;
 
 #[cfg(feature = "http")]

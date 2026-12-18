@@ -20,7 +20,9 @@ use tokio::time::timeout;
 
 use crate::error::GuestError;
 use crate::protocol::JsonRpcMessage;
+use crate::protocol::JsonRpcRequest;
 use crate::transport::MessageTransport;
+use crate::transport::RequestLifetime;
 use crate::transport::TransportFuture;
 
 const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
@@ -80,6 +82,7 @@ struct StdioReader {
 struct StdioWriter {
     writer: Option<BufWriter<ChildStdin>>,
     buffer: Vec<u8>,
+    mid_frame: bool,
 }
 
 pub struct StdioChild {
@@ -131,12 +134,12 @@ impl StdioChild {
 
 pub struct StdioTransport {
     reader: Mutex<StdioReader>,
-    writer: Mutex<StdioWriter>,
+    writer: Arc<Mutex<StdioWriter>>,
     child: Mutex<Child>,
     write_timeout: Duration,
     shutdown_timeout: Duration,
     kill_timeout: Duration,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     reaped: AtomicBool,
     shutdown_lock: Mutex<()>,
 }
@@ -153,60 +156,86 @@ impl StdioTransport {
                 reader: child.stdout,
                 buffer: Vec::new(),
             }),
-            writer: Mutex::new(StdioWriter {
+            writer: Arc::new(Mutex::new(StdioWriter {
                 writer: Some(child.stdin),
                 buffer: Vec::new(),
-            }),
+                mid_frame: false,
+            })),
             child: Mutex::new(child.child),
             write_timeout,
             shutdown_timeout,
             kill_timeout,
-            closed: AtomicBool::new(false),
+            closed: Arc::default(),
             reaped: AtomicBool::new(false),
             shutdown_lock: Mutex::new(()),
         })
     }
 
-    async fn write_message(&self, message: &JsonRpcMessage) -> Result<(), GuestError> {
+    async fn write_message(
+        &self,
+        message: &JsonRpcMessage,
+        lifetime: Option<&RequestLifetime>,
+    ) -> Result<(), GuestError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(GuestError::Disconnected);
         }
-        let result = timeout(self.write_timeout, async {
-            let mut state = self.writer.lock().await;
-            let StdioWriter { writer, buffer } = &mut *state;
-            let writer = writer.as_mut().ok_or(GuestError::Disconnected)?;
+        let deadline = tokio::time::Instant::now() + self.write_timeout;
+        let locked = tokio::time::timeout_at(deadline, Arc::clone(&self.writer).lock_owned());
+        let Ok(mut state) = locked.await else {
+            self.closed.store(true, Ordering::Release);
+            return Err(GuestError::Timeout(self.write_timeout));
+        };
+        lifetime.map_or(Ok(()), RequestLifetime::check)?;
+        if state.mid_frame || state.writer.is_none() {
+            self.closed.store(true, Ordering::Release);
+            return Err(GuestError::Disconnected);
+        }
+        state.buffer.clear();
+        if let Err(error) = serde_json::to_writer(&mut state.buffer, message) {
+            recycle_buffer(&mut state.buffer);
+            return Err(error.into());
+        }
+        state.buffer.push(b'\n');
+        state.mid_frame = true;
+        let closed = Arc::clone(&self.closed);
+        let write_timeout = self.write_timeout;
+        let frame = tokio::spawn(async move {
+            let StdioWriter {
+                writer,
+                buffer,
+                mid_frame,
+            } = &mut *state;
             let buffer = RecycledBuffer(buffer);
-            buffer.0.clear();
-            serde_json::to_writer(&mut *buffer.0, message)?;
-            buffer.0.push(b'\n');
-            let result = async {
+            let written = tokio::time::timeout_at(deadline, async {
+                let writer = writer.as_mut().ok_or(GuestError::Disconnected)?;
                 writer.write_all(buffer.0).await?;
                 writer.flush().await?;
-                Ok::<(), std::io::Error>(())
+                Ok::<(), GuestError>(())
+            })
+            .await
+            .unwrap_or(Err(GuestError::Timeout(write_timeout)));
+            match written {
+                Ok(()) => *mid_frame = false,
+                Err(_) => closed.store(true, Ordering::Release),
             }
-            .await;
-            result.map_err(GuestError::from)
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => {
-                self.closed.store(true, Ordering::Release);
-                Err(error)
-            }
-            Err(_) => {
-                self.closed.store(true, Ordering::Release);
-                Err(GuestError::Timeout(self.write_timeout))
-            }
+            written
+        });
+        frame.await.unwrap_or(Err(GuestError::Disconnected))
+    }
+
+    fn exited(&self, child: &mut Child) -> Result<bool, GuestError> {
+        let exited = child.try_wait()?.is_some();
+        if exited {
+            self.reaped.store(true, Ordering::Release);
         }
+        Ok(exited)
     }
 
     async fn reap_child(&self, graceful_timeout: Option<Duration>) -> Result<(), GuestError> {
         let mut child = self.child.lock().await;
         let pid = child.id();
 
-        if child.try_wait()?.is_some() {
-            self.reaped.store(true, Ordering::Release);
+        if self.exited(&mut child)? {
             return Ok(());
         }
 
@@ -233,8 +262,7 @@ impl StdioTransport {
         }
 
         if let Err(error) = child.start_kill() {
-            if child.try_wait()?.is_some() {
-                self.reaped.store(true, Ordering::Release);
+            if self.exited(&mut child)? {
                 return Ok(());
             }
             return Err(error.into());
@@ -300,7 +328,16 @@ impl StdioTransport {
 
 impl MessageTransport for StdioTransport {
     fn send<'a>(&'a self, message: JsonRpcMessage) -> TransportFuture<'a, ()> {
-        Box::pin(async move { self.write_message(&message).await })
+        Box::pin(async move { self.write_message(&message, None).await })
+    }
+
+    fn send_request<'a>(
+        &'a self,
+        request: JsonRpcRequest,
+        lifetime: &'a RequestLifetime,
+    ) -> TransportFuture<'a, ()> {
+        let message = JsonRpcMessage::Request(request);
+        Box::pin(async move { self.write_message(&message, Some(lifetime)).await })
     }
 
     fn recv<'a>(&'a self) -> TransportFuture<'a, JsonRpcMessage> {

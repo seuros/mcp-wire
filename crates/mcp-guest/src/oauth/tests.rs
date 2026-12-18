@@ -704,3 +704,169 @@ async fn holders_renewing_at_once_spend_the_refresh_token_once() {
         .count();
     assert_eq!(refreshes, 1);
 }
+
+/// MOCKED: an issuer that rotates on receipt, then answers slowly.
+#[tokio::test]
+async fn a_refresh_its_caller_gave_up_on_is_kept_for_the_next() {
+    let spent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let token_endpoint = {
+        let spent = Arc::clone(&spent);
+        let routes = Arc::new(spec_routes());
+        service_fn(move |req: Request| {
+            let (spent, routes) = (Arc::clone(&spent), Arc::clone(&routes));
+            async move {
+                let path = req
+                    .uri()
+                    .path()
+                    .map(|path| path.as_encoded_str().into_owned())
+                    .unwrap_or_default();
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let (status, value) = if path == "/oauth/token" {
+                    let refresh = form(&String::from_utf8_lossy(&body))["refresh_token"].clone();
+                    let reused = spent.lock().unwrap().contains(&refresh);
+                    spent.lock().unwrap().push(refresh);
+                    if reused {
+                        (StatusCode::BAD_REQUEST, json!({"error": "invalid_grant"}))
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        (
+                            StatusCode::OK,
+                            json!({
+                                "access_token": "access-2",
+                                "refresh_token": "refresh-2",
+                                "expires_in": 3600,
+                            }),
+                        )
+                    }
+                } else {
+                    routes
+                        .get(path.as_str())
+                        .cloned()
+                        .unwrap_or((StatusCode::NOT_FOUND, json!({"error": "not_found"})))
+                };
+                Ok::<_, OpaqueError>(
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&value).unwrap()))
+                        .unwrap(),
+                )
+            }
+        })
+        .boxed()
+    };
+    let client = discover_with(Fetcher::with_client(token_endpoint), ENDPOINT, None)
+        .await
+        .unwrap()
+        .client(ClientCredentials::public("client-1"));
+    let store = MemoryStore::default();
+    let authorizer = OAuthAuthorizer::new(client, expired_tokens()).store(store.clone());
+
+    let gave_up = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        authorizer.authorization(),
+    )
+    .await;
+    assert!(gave_up.is_err());
+    assert_eq!(
+        authorizer.authorization().await.unwrap().as_deref(),
+        Some("Bearer access-2")
+    );
+    assert_eq!(*spent.lock().unwrap(), ["refresh-1"]);
+    assert_eq!(store.saved(), ["access-2"]);
+}
+
+/// MOCKED: an issuer that never answers a refresh.
+#[tokio::test]
+async fn a_stalled_issuer_does_not_wedge_the_authorizer() {
+    let routes = Arc::new(spec_routes());
+    let stalled = service_fn(move |req: Request| {
+        let routes = Arc::clone(&routes);
+        async move {
+            let path = req
+                .uri()
+                .path()
+                .map(|path| path.as_encoded_str().into_owned())
+                .unwrap_or_default();
+            if path == "/oauth/token" {
+                std::future::pending::<()>().await;
+            }
+            let (status, value) = routes
+                .get(path.as_str())
+                .cloned()
+                .unwrap_or((StatusCode::NOT_FOUND, json!({"error": "not_found"})));
+            Ok::<_, OpaqueError>(
+                Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&value).unwrap()))
+                    .unwrap(),
+            )
+        }
+    })
+    .boxed();
+    let http = Fetcher::with_client(stalled).with_timeout(std::time::Duration::from_millis(100));
+    let client = discover_with(http, ENDPOINT, None)
+        .await
+        .unwrap()
+        .client(ClientCredentials::public("client-1"));
+    let authorizer = OAuthAuthorizer::new(client, expired_tokens());
+
+    let gave_up = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        authorizer.authorization(),
+    )
+    .await;
+    assert!(gave_up.is_err());
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        authorizer.authorization(),
+    )
+    .await
+    .expect("the authorizer is wedged");
+    assert_eq!(next.unwrap().as_deref(), Some("Bearer access-1"));
+}
+
+/// MOCKED: an authorization server that registers anyone.
+#[tokio::test]
+async fn registration_names_the_application_type_its_redirect_implies() {
+    let mut routes = spec_routes();
+    routes.insert(
+        "/oauth/register",
+        (StatusCode::CREATED, json!({"client_id": "client-1"})),
+    );
+    let (http, seen) = server(routes);
+    let discovery = discover_with(http, ENDPOINT, None).await.unwrap();
+    let redirects = [
+        ("http://127.0.0.1:9999/callback", "native"),
+        ("http://localhost:9999/callback", "native"),
+        ("http://[::1]:9999/callback", "native"),
+        ("com.example.app:/callback", "native"),
+        ("https://app.example/callback", "web"),
+    ];
+    for (redirect, _) in redirects {
+        let registration = ClientRegistration {
+            client_name: "probe".into(),
+            redirect_uri: redirect.into(),
+            client_uri: None,
+            scope: None,
+        };
+        discovery.register(&registration).await.unwrap();
+    }
+    let overridden = discovery.with_application_type(ApplicationType::Web);
+    overridden
+        .register(&ClientRegistration::new("probe", redirects[0].0))
+        .await
+        .unwrap();
+
+    let sent: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|seen| seen.path == "/oauth/register")
+        .map(|seen| serde_json::from_str::<Value>(&seen.body).unwrap()["application_type"].clone())
+        .collect();
+    let mut expected: Vec<Value> = redirects.iter().map(|(_, kind)| json!(kind)).collect();
+    expected.push(json!("web"));
+    assert_eq!(sent, expected);
+}

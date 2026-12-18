@@ -38,3 +38,24 @@ fn guest_error_classification_covers_main_variants() {
         assert!(err.retry_after().is_none());
     }
 }
+
+#[test]
+fn a_fanned_out_error_keeps_its_variant() {
+    let json = GuestError::Json(serde_json::from_str::<serde_json::Value>("{").unwrap_err());
+    let io = GuestError::Transport(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "reset",
+    ));
+    std::assert_matches!(json.clone_for_fanout(), GuestError::Json(_));
+    std::assert_matches!(
+        io.clone_for_fanout(),
+        GuestError::Transport(error) if error.kind() == std::io::ErrorKind::ConnectionReset
+    );
+    for error in [json, io] {
+        assert_eq!(
+            error.clone_for_fanout().is_retryable(),
+            error.is_retryable()
+        );
+        assert_eq!(error.clone_for_fanout().to_string(), error.to_string());
+    }
+}

@@ -27,21 +27,15 @@ pub use mcp_wire::protocol::types::ToolAnnotations;
 pub use mcp_wire::protocol::types::ToolExecution;
 pub use mcp_wire::protocol::version::JSON_RPC_VERSION;
 pub use mcp_wire::protocol::version::ProtocolVersion;
+pub use mcp_wire::protocol::version::SUPPORTED_PROTOCOL_VERSIONS;
+pub use mcp_wire::protocol::version::is_supported_protocol_version;
 
 /// The protocol version this client asks for in `initialize`.
 pub const LATEST_PROTOCOL_VERSION: &str = ProtocolVersion::LATEST_HANDSHAKE.as_str();
 
-/// The protocol versions this client speaks.
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[LATEST_PROTOCOL_VERSION];
-
-/// Whether this client speaks `version`; stateless versions have no `initialize`.
-pub fn is_supported_protocol_version(version: &str) -> bool {
-    ProtocolVersion::parse(version).is_some_and(|version| !version.is_stateless())
-}
-
 /// JSON-RPC error code a server returns when it refuses the protocol version
 /// the client asked for.
-pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
+pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = ErrorCode::UNSUPPORTED_PROTOCOL_VERSION;
 
 /// Fixed request id for `initialize`; session ids start above it and the
 /// HTTP transport matches on it during session recovery.
@@ -179,11 +173,44 @@ pub type StringMap = BTreeMap<String, String>;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EmptyObject {}
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum OneOrMany<T> {
     One(T),
     Many(Vec<T>),
+}
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for OneOrMany<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            many @ Value::Array(_) => serde_json::from_value(many).map(Self::Many),
+            one => serde_json::from_value(one).map(Self::One),
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+impl<T> OneOrMany<T> {
+    pub(crate) fn into_value(
+        self,
+        item: impl FnMut(T) -> Result<Value, serde_json::Error>,
+    ) -> Result<Value, serde_json::Error> {
+        match self {
+            Self::One(one) => Ok(one).and_then(item),
+            Self::Many(many) => many
+                .into_iter()
+                .map(item)
+                .collect::<Result<_, _>>()
+                .map(Value::Array),
+        }
+    }
+}
+
+pub(crate) fn object<const N: usize>(fields: [(&str, Option<Value>); N]) -> Value {
+    let present = fields
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.to_owned(), value?)));
+    Value::Object(present.collect())
 }
 
 impl<T> From<T> for OneOrMany<T> {

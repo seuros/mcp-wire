@@ -24,11 +24,7 @@ struct SeenRequest {
 
 async fn record_request(req: Request) -> SeenRequest {
     let http_method = req.method().as_str().to_string();
-    let session_id = req
-        .headers()
-        .get(HEADER_SESSION_ID)
-        .and_then(|value| value.to_str().ok())
-        .map(ToOwned::to_owned);
+    let session_id = header_value(req.headers(), HEADER_SESSION_ID).map(ToOwned::to_owned);
     let rpc_method = if http_method == "POST" {
         let body = req.into_body().collect().await.unwrap().to_bytes();
         let value: serde_json::Value = serde_json::from_slice(body.as_ref()).unwrap();
@@ -47,7 +43,7 @@ async fn record_request(req: Request) -> SeenRequest {
     }
 }
 
-fn initialize_http_response(session_id: &str) -> Response {
+pub(super) fn initialize_http_response(session_id: &str) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, MIME_APPLICATION_JSON)
@@ -136,7 +132,8 @@ async fn transport_posts_initialize_response() {
             .lifecycle()
             .data()
             .unwrap()
-            .session_id
+            .session
+            .id
             .as_deref(),
         Some("session-123")
     );
@@ -436,7 +433,7 @@ async fn transport_recovers_session_on_404_and_retries_request() {
     let ping = JsonRpcMessage::Request(JsonRpcRequest::new(json!(2), "ping", Some(json!({}))));
     assert_matches!(transport.send(ping.clone()).await, Err(GuestError::Http(_)));
     assert!(!transport.inner.has_active_session().await);
-    transport.inner.recover_session(0).await.unwrap();
+    transport.inner.recover_session().await.unwrap();
     assert!(transport.inner.has_active_session().await);
     transport.send(ping).await.unwrap();
 
@@ -476,7 +473,8 @@ async fn transport_recovers_session_on_404_and_retries_request() {
             .lifecycle()
             .data()
             .unwrap()
-            .session_id
+            .session
+            .id
             .as_deref(),
         Some("session-2"),
     );
@@ -526,22 +524,13 @@ async fn transport_recovers_missing_session_without_double_executing_tool_call()
                         .status(StatusCode::ACCEPTED)
                         .body(Body::empty())
                         .unwrap(),
-                    // This is the post-restart race: the SSE loop has already
-                    // cleared the old session, so the request has no header.
-                    // A conforming server rejects it before tool dispatch.
-                    2 => Response::builder()
-                        .status(StatusCode::BAD_REQUEST)
-                        .body(Body::from(
-                            json!({"error": "Missing Mcp-Session-Id header"}).to_string(),
-                        ))
-                        .unwrap(),
-                    3 => initialize_http_response("session-2"),
-                    4 => Response::builder()
+                    2 => initialize_http_response("session-2"),
+                    3 => Response::builder()
                         .status(StatusCode::ACCEPTED)
                         .header(HEADER_SESSION_ID, "session-2")
                         .body(Body::empty())
                         .unwrap(),
-                    5 => {
+                    4 => {
                         executed_tool_calls.fetch_add(1, Ordering::Relaxed);
                         Response::builder()
                             .status(StatusCode::OK)
@@ -596,10 +585,8 @@ async fn transport_recovers_missing_session_without_double_executing_tool_call()
 
     // Mirror the SSE restart race: the background GET observes the dead
     // session and clears local state before the foreground request starts.
-    transport
-        .inner
-        .clear_session_state(transport.inner.session_generation.load(Ordering::Acquire))
-        .unwrap();
+    let session = transport.inner.lifecycle().data().unwrap().session.clone();
+    transport.inner.clear_session_state(&session).unwrap();
 
     transport
         .send(JsonRpcMessage::Request(JsonRpcRequest::new(
@@ -626,9 +613,61 @@ async fn transport_recovers_missing_session_without_double_executing_tool_call()
         .iter()
         .filter(|request| request.rpc_method.as_deref() == Some("tools/call"))
         .collect::<Vec<_>>();
-    assert_eq!(tool_posts.len(), 2);
-    assert_eq!(tool_posts[0].session_id, None);
-    assert_eq!(tool_posts[1].session_id.as_deref(), Some("session-2"));
+    assert_eq!(tool_posts.len(), 1);
+    assert_eq!(tool_posts[0].session_id.as_deref(), Some("session-2"));
+}
+
+#[tokio::test]
+async fn concurrent_sends_share_recovery_after_a_failed_initialize() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let client = service_fn(move |req: Request| {
+        let count = Arc::clone(&count);
+        async move {
+            let seen = record_request(req).await;
+            let response = match seen.rpc_method.as_deref() {
+                Some("initialize") => match count.fetch_add(1, Ordering::Relaxed) {
+                    0 => initialize_http_response("first"),
+                    1 => Response::builder().status(500).body(Body::empty()).unwrap(),
+                    2 => {
+                        tokio::task::yield_now().await;
+                        initialize_http_response("restored")
+                    }
+                    _ => panic!("unexpected extra recovery"),
+                },
+                Some("ping") => {
+                    assert_eq!(seen.session_id.as_deref(), Some("first"));
+                    Response::builder().status(404).body(Body::empty()).unwrap()
+                }
+                Some("tools/list") => {
+                    assert_eq!(seen.session_id.as_deref(), Some("restored"));
+                    accepted()
+                }
+                _ => accepted(),
+            };
+            Ok::<_, OpaqueError>(response)
+        }
+    })
+    .boxed();
+    let transport = test_transport(false, client);
+    send_initialize(&transport).await;
+    recv_soon(&transport).await;
+    transport
+        .send(JsonRpcMessage::Notification(JsonRpcRequest::notification(
+            "notifications/initialized",
+            None,
+        )))
+        .await
+        .unwrap();
+    let send = |id, method| {
+        let request = JsonRpcRequest::new(id, method, None);
+        transport.send(JsonRpcMessage::Request(request))
+    };
+    assert_matches!(send(json!(2), "ping").await, Err(GuestError::Http(_)));
+    let (a, b) = tokio::join!(send(json!(3), "tools/list"), send(json!(4), "tools/list"));
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
 }
 
 #[test]
@@ -679,14 +718,14 @@ async fn transport_applies_custom_headers_and_merges_accept() {
         client,
     );
 
-    let post_request = transport
+    let (post_request, _) = transport
         .inner
         .build_post_request(
             &JsonRpcMessage::Request(JsonRpcRequest::new(json!(1), "initialize", None)),
             true,
+            &[],
             None,
         )
-        .await
         .unwrap();
 
     assert_eq!(
@@ -707,12 +746,12 @@ async fn transport_applies_custom_headers_and_merges_accept() {
     {
         let mut lifecycle = transport.inner.lifecycle();
         let data = lifecycle.data_mut().unwrap();
-        data.session_id = Some("session-123".to_string());
+        data.session.id = Some("session-123".into());
         data.negotiated_version = Some("2025-11-25".to_string());
         data.last_event_id = Some("event-42".to_string());
     }
 
-    let get_request = transport.inner.build_get_request(None, None).await.unwrap();
+    let (get_request, _) = transport.inner.build_get_request(None, None).unwrap();
     assert_eq!(
         get_request.headers()["authorization"].to_str().unwrap(),
         "Bearer secret"
@@ -755,10 +794,7 @@ fn accepted() -> Response {
 }
 
 fn last_event_id(req: &Request) -> Option<String> {
-    req.headers()
-        .get(HEADER_LAST_EVENT_ID)
-        .and_then(|value| value.to_str().ok())
-        .map(ToOwned::to_owned)
+    header_value(req.headers(), HEADER_LAST_EVENT_ID).map(ToOwned::to_owned)
 }
 
 fn test_transport(open_sse_stream: bool, client: HttpClient) -> Arc<HttpTransport> {
@@ -947,4 +983,139 @@ async fn get_reconnect_waits_at_least_the_server_retry() {
     let opened = opened.lock().unwrap().clone();
     assert!(opened[1] - opened[0] >= Duration::from_millis(300));
     transport.force_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_recovery_resends_the_callers_initialize_meta() {
+    let metas = recovered_initialize_metas(1, None).await;
+    assert_eq!(
+        metas,
+        [
+            json!({"com.example/tenant": "acme"}),
+            json!({"com.example/tenant": "acme"})
+        ]
+    );
+}
+
+#[tokio::test]
+async fn each_recovery_carries_the_hooks_answer_of_the_moment() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let hook: crate::stateless::RequestMetaHook = Arc::new(move |method| {
+        let nth = asked.fetch_add(1, Ordering::SeqCst);
+        (method == "initialize")
+            .then(|| serde_json::from_value(json!({format!("com.example/hook-{nth}"): nth})))
+            .and_then(Result::ok)
+    });
+    let metas = recovered_initialize_metas(2, Some(hook)).await;
+    assert_eq!(
+        metas,
+        [
+            json!({"com.example/tenant": "acme"}),
+            json!({"com.example/hook-0": 0}),
+            json!({"com.example/hook-1": 1}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_recovery_drops_meta_the_hook_no_longer_supplies() {
+    let hook: crate::stateless::RequestMetaHook = Arc::new(|_| None);
+    let metas = recovered_initialize_metas(1, Some(hook)).await;
+    assert_eq!(
+        metas,
+        [
+            json!({"com.example/tenant": "acme"}),
+            serde_json::Value::Null
+        ]
+    );
+}
+
+async fn recovered_initialize_metas(
+    recoveries: usize,
+    hook: Option<crate::stateless::RequestMetaHook>,
+) -> Vec<serde_json::Value> {
+    let metas = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listed = Arc::new(AtomicUsize::new(0));
+    let client = {
+        let (metas, listed) = (Arc::clone(&metas), Arc::clone(&listed));
+        service_fn(move |req: Request| {
+            let (metas, listed) = (Arc::clone(&metas), Arc::clone(&listed));
+            async move {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let response = match body["method"].as_str() {
+                    Some("initialize") => {
+                        metas.lock().unwrap().push(body["params"]["_meta"].clone());
+                        initialize_http_response("session-1")
+                    }
+                    Some("tools/list")
+                        if {
+                            let nth = listed.fetch_add(1, Ordering::SeqCst);
+                            nth % 2 == 0 && nth / 2 < recoveries
+                        } =>
+                    {
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                    Some("tools/list") => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, MIME_APPLICATION_JSON)
+                        .header(HEADER_SESSION_ID, "session-1")
+                        .body(Body::from(
+                            serde_json::to_vec(&JsonRpcMessage::Response(
+                                JsonRpcResponse::success(json!(2), json!({"tools": []})),
+                            ))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                    _ => accepted(),
+                };
+                Ok::<_, OpaqueError>(response)
+            }
+        })
+        .boxed()
+    };
+    let transport = test_transport(false, client);
+    if let Some(hook) = hook {
+        transport.link().set_request_meta(hook);
+    }
+    let mut initialize = serde_json::to_value(InitializeRequest {
+        protocol_version: "2025-11-25".to_string(),
+        capabilities: ClientCapabilities::default(),
+        client_info: Implementation::new("mcp-guest", "0.1.0"),
+    })
+    .unwrap();
+    initialize["_meta"] = json!({"com.example/tenant": "acme"});
+    transport
+        .send(JsonRpcMessage::Request(JsonRpcRequest::new(
+            json!(1),
+            "initialize",
+            Some(initialize),
+        )))
+        .await
+        .unwrap();
+    recv_soon(&transport).await;
+    transport
+        .send(JsonRpcMessage::Notification(JsonRpcRequest::notification(
+            "notifications/initialized",
+            None,
+        )))
+        .await
+        .unwrap();
+
+    for _ in 0..recoveries {
+        transport
+            .send(JsonRpcMessage::Request(JsonRpcRequest::new(
+                json!(2),
+                "tools/list",
+                None,
+            )))
+            .await
+            .unwrap();
+        recv_soon(&transport).await;
+    }
+    transport.force_shutdown().await.unwrap();
+    std::mem::take(&mut *metas.lock().unwrap())
 }

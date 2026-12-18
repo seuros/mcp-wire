@@ -1,4 +1,5 @@
 use super::MessageTransport;
+use crate::lock::lock;
 use state_machines::state_machine;
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
@@ -69,28 +70,21 @@ impl RuntimeLifecycle {
         }
     }
 
-    pub fn accepting(&self) -> bool {
-        self.machine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .current_state()
-            == SessionRuntimeState::Running
+    pub fn ensure_accepting(&self) -> Result<(), crate::error::GuestError> {
+        if lock(&self.machine).current_state() == SessionRuntimeState::Running {
+            return Ok(());
+        }
+        Err(crate::error::GuestError::Disconnected)
     }
 
     pub fn begin_close(&self) -> Option<Arc<RuntimeResources>> {
-        let mut machine = self
-            .machine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut machine = lock(&self.machine);
         machine.handle(SessionRuntimeEvent::Close).ok()?;
         machine.owned_data().cloned()
     }
 
     pub fn finish(&self) {
-        let mut machine = self
-            .machine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut machine = lock(&self.machine);
         assert!(machine.handle(SessionRuntimeEvent::Finish).is_ok());
     }
 }

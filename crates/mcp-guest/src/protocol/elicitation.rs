@@ -35,17 +35,30 @@ pub struct FormElicitationRequest {
 pub struct UrlElicitationRequest {
     pub mode: ElicitationMode,
     pub message: String,
-    pub elicitation_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elicitation_id: Option<String>,
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskMetadata>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum CreateElicitationRequest {
     Url(UrlElicitationRequest),
     Form(FormElicitationRequest),
+}
+
+impl<'de> Deserialize<'de> for CreateElicitationRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let request = Value::deserialize(deserializer)?;
+        if request.get("url").is_some() {
+            serde_json::from_value(request).map(Self::Url)
+        } else {
+            serde_json::from_value(request).map(Self::Form)
+        }
+        .map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -54,6 +67,15 @@ pub struct CreateElicitationResult {
     pub action: ElicitationAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Value>,
+}
+
+impl CreateElicitationResult {
+    pub(crate) fn into_value(self) -> Result<Value, serde_json::Error> {
+        Ok(super::object([
+            ("action", Some(serde_json::to_value(self.action)?)),
+            ("content", self.content),
+        ]))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

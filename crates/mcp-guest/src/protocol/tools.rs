@@ -63,6 +63,23 @@ pub struct CallToolRequestParams {
     pub task: Option<TaskMetadata>,
 }
 
+impl CallToolRequestParams {
+    pub(crate) fn into_value(self) -> Result<Value, serde_json::Error> {
+        let mut object = Map::new();
+        object.insert("name".to_owned(), Value::String(self.name));
+        if let Some(arguments) = self.arguments {
+            object.insert("arguments".to_owned(), Value::Object(arguments));
+        }
+        if let Some(meta) = self.meta {
+            object.insert("_meta".to_owned(), meta);
+        }
+        if let Some(task) = self.task {
+            object.insert("task".to_owned(), serde_json::to_value(task)?);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CallToolResult {
@@ -70,7 +87,11 @@ pub struct CallToolResult {
     pub content: Vec<ContentBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "mcp_wire::content::types::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub structured_content: Option<Value>,
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,

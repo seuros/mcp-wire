@@ -9,6 +9,7 @@ use serde_json::json;
 
 use super::*;
 use crate::auth::AuthFuture;
+use crate::transport::test_support::numbered_token;
 
 /// Hands out `token-N`; a refresh bumps N.
 struct CountingAuthorizer {
@@ -29,8 +30,7 @@ impl CountingAuthorizer {
 
 impl Authorizer for CountingAuthorizer {
     fn authorization(&self) -> AuthFuture<'_, Option<String>> {
-        let generation = self.generation.load(Ordering::SeqCst);
-        Box::pin(async move { Ok(Some(format!("Bearer token-{generation}"))) })
+        numbered_token(&self.generation)
     }
 
     fn unauthorized<'a>(
@@ -60,38 +60,16 @@ fn unauthorized() -> Response {
         .unwrap()
 }
 
-fn initialized() -> Response {
-    let body = serde_json::to_vec(&JsonRpcMessage::Response(JsonRpcResponse::success(
-        json!(1),
-        json!({
-            "protocolVersion": "2025-11-25",
-            "capabilities": {},
-            "serverInfo": {"name": "test-server", "version": "0.1.0"}
-        }),
-    )))
-    .unwrap();
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, MIME_APPLICATION_JSON)
-        .header(HEADER_SESSION_ID, "session-1")
-        .body(Body::from(body))
-        .unwrap()
-}
-
 /// Accepts only `accepted`; records every `Authorization` it saw.
 fn gatekeeper(accepted: &'static str, seen: Arc<Mutex<Vec<Option<String>>>>) -> HttpClient {
     service_fn(move |req: Request| {
         let seen = Arc::clone(&seen);
         async move {
-            let authorization = req
-                .headers()
-                .get(AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .map(ToOwned::to_owned);
+            let authorization = header_value(req.headers(), AUTHORIZATION).map(ToOwned::to_owned);
             let allowed = authorization.as_deref() == Some(accepted);
             seen.lock().unwrap().push(authorization);
             Ok::<_, OpaqueError>(if allowed {
-                initialized()
+                super::tests::initialize_http_response("session-1")
             } else {
                 unauthorized()
             })
@@ -181,4 +159,178 @@ async fn without_an_authorizer_a_401_is_unauthorized() {
     assert_matches!(error, GuestError::Unauthorized(_));
     assert!(!error.is_retryable());
     assert_eq!(*seen.lock().unwrap(), [Some("Bearer static".to_owned())]);
+}
+
+struct FailingRefresh(fn() -> GuestError);
+
+impl Authorizer for FailingRefresh {
+    fn authorization(&self) -> AuthFuture<'_, Option<String>> {
+        Box::pin(async { Ok(Some("Bearer token-1".to_owned())) })
+    }
+
+    fn unauthorized<'a>(
+        &'a self,
+        _rejected: Option<&'a str>,
+        _challenge: &'a Challenge,
+    ) -> AuthFuture<'a, bool> {
+        Box::pin(async move { Err((self.0)()) })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_refresh_keeps_its_own_error() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let authorizer = Arc::new(FailingRefresh(|| {
+        GuestError::Timeout(Duration::from_secs(1))
+    }));
+    let transport = transport(gatekeeper("never", Arc::clone(&seen)), Some(authorizer));
+
+    let error = transport.send(initialize()).await.unwrap_err();
+
+    assert_matches!(error, GuestError::Timeout(_));
+    assert!(error.is_retryable());
+}
+
+/// MOCKED: a stateful HTTP server whose standalone stream answers 401.
+#[tokio::test]
+async fn a_failed_refresh_leaves_the_stateful_stream_retrying() {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&gets);
+    let client = service_fn(move |req: Request| {
+        let counted = Arc::clone(&counted);
+        async move {
+            Ok::<_, OpaqueError>(match req.method().as_str() {
+                "GET" => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    unauthorized()
+                }
+                _ if header_value(req.headers(), HEADER_SESSION_ID).is_some() => {
+                    Response::builder()
+                        .status(StatusCode::ACCEPTED)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+                _ => super::tests::initialize_http_response("session-1"),
+            })
+        }
+    })
+    .boxed();
+    let authorizer = Arc::new(FailingRefresh(|| GuestError::Http("issuer down".into())));
+    let transport = HttpTransport::with_client(
+        HttpClientConfig {
+            endpoint: Url::parse("http://localhost:62770/mcp").unwrap(),
+            open_sse_stream: true,
+            reconnect_delay: Duration::from_millis(5),
+            default_headers: Vec::new(),
+            authorizer: Some(authorizer),
+        },
+        client,
+    );
+
+    transport.send(initialize()).await.unwrap();
+    transport
+        .send(JsonRpcMessage::Notification(JsonRpcRequest::notification(
+            "notifications/initialized",
+            None,
+        )))
+        .await
+        .unwrap();
+
+    for _ in 0..200 {
+        if gets.load(Ordering::SeqCst) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(gets.load(Ordering::SeqCst) >= 3, "the stream gave up");
+    transport.force_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_malformed_refresh_answer_leaves_the_stateful_stream_retrying() {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&gets);
+    let client = service_fn(move |req: Request| {
+        let counted = Arc::clone(&counted);
+        async move {
+            Ok::<_, OpaqueError>(match req.method().as_str() {
+                "GET" => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    unauthorized()
+                }
+                _ if header_value(req.headers(), HEADER_SESSION_ID).is_some() => {
+                    Response::builder()
+                        .status(StatusCode::ACCEPTED)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+                _ => super::tests::initialize_http_response("session-1"),
+            })
+        }
+    })
+    .boxed();
+    let authorizer = Arc::new(FailingRefresh(|| {
+        GuestError::Json(serde_json::from_str::<serde_json::Value>("{").unwrap_err())
+    }));
+    let transport = HttpTransport::with_client(
+        HttpClientConfig {
+            endpoint: Url::parse("http://localhost:62770/mcp").unwrap(),
+            open_sse_stream: true,
+            reconnect_delay: Duration::from_millis(5),
+            default_headers: Vec::new(),
+            authorizer: Some(authorizer),
+        },
+        client,
+    );
+
+    transport.send(initialize()).await.unwrap();
+    transport
+        .send(JsonRpcMessage::Notification(JsonRpcRequest::notification(
+            "notifications/initialized",
+            None,
+        )))
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if gets.load(Ordering::SeqCst) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(gets.load(Ordering::SeqCst) >= 3, "the stream gave up");
+    transport.force_shutdown().await.unwrap();
+}
+
+struct OutageThenCount(AtomicUsize);
+
+impl Authorizer for OutageThenCount {
+    fn authorization(&self) -> AuthFuture<'_, Option<String>> {
+        Box::pin(async { Ok(Some("Bearer token-1".to_owned())) })
+    }
+
+    fn unauthorized<'a>(
+        &'a self,
+        _rejected: Option<&'a str>,
+        _challenge: &'a Challenge,
+    ) -> AuthFuture<'a, bool> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(GuestError::Http("issuer down".into()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn every_initialize_outside_a_connect_gets_its_own_refresh() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let authorizer = Arc::new(OutageThenCount(AtomicUsize::new(0)));
+    let transport = transport(
+        gatekeeper("never", Arc::clone(&seen)),
+        Some(Arc::clone(&authorizer) as Arc<dyn Authorizer>),
+    );
+
+    for _ in 0..2 {
+        assert_matches!(transport.send(initialize()).await, Err(GuestError::Http(_)));
+    }
+    assert_eq!(authorizer.0.load(Ordering::SeqCst), 2);
 }

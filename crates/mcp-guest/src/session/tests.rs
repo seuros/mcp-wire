@@ -3,25 +3,23 @@ use crate::handler::NoopClientHandler;
 use crate::protocol::ClientCapabilities;
 use crate::protocol::Implementation;
 use crate::protocol::JsonRpcMessage;
-use crate::protocol::JsonRpcResponse;
 use crate::runtime::ConnectionOptions;
 use crate::runtime::connect_with_transport;
 use crate::transport::TransportFuture;
+use crate::transport::test_support::Inbox;
+use crate::transport::test_support::closed;
 use tokio::sync::Mutex;
 
 struct CursorLoopTransport {
-    incoming_tx: mpsc::UnboundedSender<JsonRpcMessage>,
-    incoming_rx: Mutex<mpsc::UnboundedReceiver<JsonRpcMessage>>,
+    inbox: Inbox,
     logging_requests: Mutex<Vec<Value>>,
     resource_reads: Mutex<Vec<Value>>,
 }
 
 impl CursorLoopTransport {
     fn new() -> Arc<Self> {
-        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         Arc::new(Self {
-            incoming_tx,
-            incoming_rx: Mutex::new(incoming_rx),
+            inbox: Inbox::new(),
             logging_requests: Mutex::new(Vec::new()),
             resource_reads: Mutex::new(Vec::new()),
         })
@@ -58,27 +56,18 @@ impl MessageTransport for CursorLoopTransport {
                     }
                     other => serde_json::json!({"unexpected": other}),
                 };
-                let _ = self
-                    .incoming_tx
-                    .send(JsonRpcMessage::Response(JsonRpcResponse::success(
-                        id, result,
-                    )));
+                self.inbox.answer(id, result);
             }
             Ok(())
         })
     }
 
     fn recv<'a>(&'a self) -> TransportFuture<'a, JsonRpcMessage> {
-        Box::pin(async move {
-            match self.incoming_rx.lock().await.recv().await {
-                Some(message) => Ok(message),
-                None => std::future::pending().await,
-            }
-        })
+        self.inbox.recv()
     }
 
     fn shutdown<'a>(&'a self) -> TransportFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        closed()
     }
 }
 
@@ -92,6 +81,7 @@ async fn logging_levels_use_typed_wire_names_and_reject_invalid_values_locally()
             capabilities: ClientCapabilities::default(),
             handler: Arc::new(NoopClientHandler),
             default_timeout: Duration::from_secs(5),
+            protocol: Default::default(),
         },
     )
     .await
@@ -144,6 +134,7 @@ async fn list_tools_rejects_a_server_that_repeats_cursors() {
             capabilities: ClientCapabilities::default(),
             handler: Arc::new(NoopClientHandler),
             default_timeout: Duration::from_secs(5),
+            protocol: Default::default(),
         },
     )
     .await
@@ -171,6 +162,7 @@ async fn read_resource_with_sends_request_meta_and_read_resource_omits_it() {
             capabilities: ClientCapabilities::default(),
             handler: Arc::new(NoopClientHandler),
             default_timeout: Duration::from_secs(5),
+            protocol: Default::default(),
         },
     )
     .await
@@ -192,5 +184,113 @@ async fn read_resource_with_sends_request_meta_and_read_resource_omits_it() {
             serde_json::json!({"uri": "demo://item/2"}),
         ]
     );
+    session.disconnect().await.unwrap();
+}
+
+/// MOCKED: a scripted server that never acknowledges a listen stream.
+#[tokio::test]
+async fn a_subscription_that_times_out_is_not_left_to_open_later() {
+    use crate::stateless::test_host::Recorder;
+    use crate::stateless::test_host::Scripted;
+    use crate::stateless::test_host::options;
+
+    let server = Scripted::new(|request| match request.method.as_str() {
+        "server/discover" => Some(Ok(Scripted::discovered())),
+        _ => None,
+    });
+    let mut options = options(Recorder::new().0);
+    options.default_timeout = Duration::from_millis(400);
+    let session = connect_with_transport(server.clone(), options)
+        .await
+        .unwrap();
+    let subscribed = || {
+        let stateless = session.inner.shared.stateless.as_ref().unwrap();
+        stateless.subscriptions.borrow().len()
+    };
+
+    let unanswered = session.subscribe_resource("file:///notes").await;
+    std::assert_matches!(unanswered, Err(GuestError::Timeout(_)));
+    assert_eq!(subscribed(), 0);
+
+    let caller = session.clone();
+    let dropped = tokio::spawn(async move { caller.subscribe_resource("file:///notes").await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(subscribed(), 1);
+    dropped.abort();
+    let _ = dropped.await;
+    assert_eq!(subscribed(), 0);
+    session.disconnect().await.unwrap();
+}
+
+/// MOCKED: a scripted server that never acknowledges a listen stream.
+#[tokio::test]
+async fn a_uri_two_callers_subscribe_to_stays_until_the_last_gives_up() {
+    use crate::stateless::test_host::Recorder;
+    use crate::stateless::test_host::Scripted;
+    use crate::stateless::test_host::options;
+
+    let server = Scripted::new(|request| match request.method.as_str() {
+        "server/discover" => Some(Ok(Scripted::discovered())),
+        _ => None,
+    });
+    let session = connect_with_transport(server.clone(), options(Recorder::new().0))
+        .await
+        .unwrap();
+    let subscribed = || {
+        let stateless = session.inner.shared.stateless.as_ref().unwrap();
+        stateless.subscriptions.borrow().len()
+    };
+    let subscribe = || {
+        let caller = session.clone();
+        tokio::spawn(async move { caller.subscribe_resource("file:///notes").await })
+    };
+
+    let (first, second) = (subscribe(), subscribe());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    first.abort();
+    let _ = first.await;
+    assert_eq!(subscribed(), 1);
+    second.abort();
+    let _ = second.await;
+    assert_eq!(subscribed(), 0);
+    session.disconnect().await.unwrap();
+}
+
+/// MOCKED: a scripted server that never acknowledges a listen stream.
+#[tokio::test]
+async fn a_stale_subscribe_dropped_late_leaves_a_newer_one_alone() {
+    use crate::stateless::test_host::Recorder;
+    use crate::stateless::test_host::Scripted;
+    use crate::stateless::test_host::options;
+
+    let server = Scripted::new(|request| match request.method.as_str() {
+        "server/discover" => Some(Ok(Scripted::discovered())),
+        _ => None,
+    });
+    let mut options = options(Recorder::new().0);
+    options.default_timeout = Duration::from_millis(300);
+    let session = connect_with_transport(server.clone(), options)
+        .await
+        .unwrap();
+    let subscribed = || {
+        let stateless = session.inner.shared.stateless.as_ref().unwrap();
+        stateless.subscriptions.borrow().len()
+    };
+    let subscribe = || {
+        let caller = session.clone();
+        tokio::spawn(async move { caller.subscribe_resource("file:///notes").await })
+    };
+
+    let stale = subscribe();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = session.unsubscribe_resource("file:///notes").await;
+    let fresh = subscribe();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stale.abort();
+    let _ = stale.await;
+    assert_eq!(subscribed(), 1);
+    fresh.abort();
+    let _ = fresh.await;
+    assert_eq!(subscribed(), 0);
     session.disconnect().await.unwrap();
 }

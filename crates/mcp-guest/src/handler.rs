@@ -19,6 +19,12 @@ pub type ClientHandlerFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>
 pub type ClientHandlerResultFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, GuestError>> + Send + 'a>>;
 
+fn unsupported<'a, T: Send + 'a>(method: String) -> ClientHandlerResultFuture<'a, T> {
+    Box::pin(std::future::ready(Err(GuestError::MethodNotSupported(
+        method,
+    ))))
+}
+
 macro_rules! noop_notification {
     ($name:ident) => {
         fn $name(&self) -> ClientHandlerFuture<'_> {
@@ -43,29 +49,21 @@ pub trait ClientHandler: Send + Sync + 'static {
     }
 
     fn list_roots(&self) -> ClientHandlerResultFuture<'_, ListRootsResult> {
-        Box::pin(async { Err(GuestError::MethodNotSupported("roots/list".to_string())) })
+        unsupported("roots/list".to_string())
     }
 
     fn create_message(
         &self,
         _request: CreateMessageRequest,
     ) -> ClientHandlerResultFuture<'_, CreateMessageResponse> {
-        Box::pin(async {
-            Err(GuestError::MethodNotSupported(
-                "sampling/createMessage".to_string(),
-            ))
-        })
+        unsupported("sampling/createMessage".to_string())
     }
 
     fn create_elicitation(
         &self,
         _request: CreateElicitationRequest,
     ) -> ClientHandlerResultFuture<'_, CreateElicitationResponse> {
-        Box::pin(async {
-            Err(GuestError::MethodNotSupported(
-                "elicitation/create".to_string(),
-            ))
-        })
+        unsupported("elicitation/create".to_string())
     }
 
     noop_notification!(on_log_message, LogMessageNotificationParams);
@@ -87,7 +85,7 @@ pub trait ClientHandler: Send + Sync + 'static {
         method: String,
         _params: Option<Value>,
     ) -> ClientHandlerResultFuture<'_, Value> {
-        Box::pin(async move { Err(GuestError::MethodNotSupported(method)) })
+        unsupported(method)
     }
 }
 

@@ -34,6 +34,34 @@ impl ClientCredentials {
     }
 }
 
+/// The OpenID Connect `application_type` a registration declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApplicationType {
+    Native,
+    Web,
+}
+
+impl ApplicationType {
+    /// `native` for a loopback or private-use redirect, `web` otherwise.
+    pub fn of_redirect(redirect_uri: &str) -> Self {
+        let Ok(redirect) = Url::parse(redirect_uri) else {
+            return Self::Web;
+        };
+        let loopback = match redirect.host() {
+            Some(url::Host::Domain(host)) => host == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if loopback || !matches!(redirect.scheme(), "http" | "https") {
+            Self::Native
+        } else {
+            Self::Web
+        }
+    }
+}
+
 /// What to register (RFC 7591 §2).
 #[derive(Debug, Clone)]
 pub struct ClientRegistration {
@@ -102,6 +130,13 @@ pub struct OAuthClient {
 }
 
 impl Discovery {
+    /// Register as `application_type`, not the type the redirect URI implies.
+    #[must_use]
+    pub const fn with_application_type(mut self, application_type: ApplicationType) -> Self {
+        self.application_type = Some(application_type);
+        self
+    }
+
     /// Register a public client (RFC 7591) for the authorization code flow.
     pub async fn register(
         &self,
@@ -124,6 +159,9 @@ impl Discovery {
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
+            "application_type": self.application_type.unwrap_or_else(|| {
+                ApplicationType::of_redirect(&registration.redirect_uri)
+            }),
         });
         if let Some(client_uri) = &registration.client_uri {
             body["client_uri"] = json!(client_uri);

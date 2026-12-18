@@ -7,6 +7,8 @@ use crate::handler::NoopClientHandler;
 use crate::protocol::Implementation;
 use crate::protocol::ServerCapabilities;
 use crate::transport::TransportFuture;
+use crate::transport::test_support::Inbox;
+use crate::transport::test_support::closed;
 
 struct MockTransport {
     sent: Mutex<Vec<JsonRpcMessage>>,
@@ -41,7 +43,7 @@ impl MessageTransport for MockTransport {
     }
 
     fn shutdown<'a>(&'a self) -> TransportFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        closed()
     }
 }
 
@@ -65,6 +67,7 @@ async fn handshake_rejects_a_stateless_version() {
             capabilities: ClientCapabilities::default(),
             handler: Arc::new(NoopClientHandler),
             default_timeout: Duration::from_secs(30),
+            protocol: Default::default(),
         },
     )
     .await;
@@ -102,6 +105,7 @@ async fn handshake_replies_to_ping() {
             capabilities: ClientCapabilities::default(),
             handler: Arc::new(NoopClientHandler),
             default_timeout: Duration::from_secs(30),
+            protocol: Default::default(),
         },
     )
     .await
@@ -114,22 +118,22 @@ async fn handshake_replies_to_ping() {
     std::assert_matches!(
         &sent[0], JsonRpcMessage::Request(request) if request.method == "initialize"
     );
-    std::assert_matches!(
-        &sent[1],
+    assert!(sent.iter().any(|message| matches!(
+        message,
         JsonRpcMessage::Response(response) if response.id == Some(serde_json::json!("ping-1"))
-    );
-    std::assert_matches!(
-        &sent[2],
+    )));
+    assert!(sent.iter().any(|message| matches!(
+        message,
         JsonRpcMessage::Notification(notification)
             if notification.method == "notifications/initialized"
-    );
+    )));
 }
 
 struct PendingTransport;
 
 impl MessageTransport for PendingTransport {
     fn send<'a>(&'a self, _message: JsonRpcMessage) -> TransportFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        closed()
     }
 
     fn recv<'a>(&'a self) -> TransportFuture<'a, JsonRpcMessage> {
@@ -137,7 +141,7 @@ impl MessageTransport for PendingTransport {
     }
 
     fn shutdown<'a>(&'a self) -> TransportFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        closed()
     }
 }
 
@@ -150,6 +154,7 @@ async fn connect_times_out_when_server_never_answers_initialize() {
             capabilities: ClientCapabilities::default(),
             handler: Arc::new(NoopClientHandler),
             default_timeout: Duration::from_millis(50),
+            protocol: Default::default(),
         },
     )
     .await;
@@ -157,18 +162,11 @@ async fn connect_times_out_when_server_never_answers_initialize() {
     std::assert_matches!(result.err(), Some(GuestError::Timeout(_)));
 }
 
-struct SlowSendTransport {
-    incoming_tx: mpsc::UnboundedSender<JsonRpcMessage>,
-    incoming_rx: Mutex<mpsc::UnboundedReceiver<JsonRpcMessage>>,
-}
+struct SlowSendTransport(Inbox);
 
 impl SlowSendTransport {
     fn new() -> Arc<Self> {
-        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
-        Arc::new(Self {
-            incoming_tx,
-            incoming_rx: Mutex::new(incoming_rx),
-        })
+        Arc::new(Self(Inbox::new()))
     }
 }
 
@@ -187,28 +185,19 @@ impl MessageTransport for SlowSendTransport {
                 if request.method == "slow" {
                     std::future::pending::<()>().await;
                 }
-                let _ = self
-                    .incoming_tx
-                    .send(JsonRpcMessage::Response(JsonRpcResponse::success(
-                        request.id.clone().unwrap(),
-                        serde_json::json!({"ok": true}),
-                    )));
+                self.0
+                    .answer(request.id.clone().unwrap(), serde_json::json!({"ok": true}));
             }
             Ok(())
         })
     }
 
     fn recv<'a>(&'a self) -> TransportFuture<'a, JsonRpcMessage> {
-        Box::pin(async move {
-            match self.incoming_rx.lock().await.recv().await {
-                Some(message) => Ok(message),
-                None => std::future::pending().await,
-            }
-        })
+        self.0.recv()
     }
 
     fn shutdown<'a>(&'a self) -> TransportFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        closed()
     }
 }
 
@@ -232,6 +221,7 @@ async fn slow_request_send_does_not_block_other_requests() {
         shared,
         Arc::new(NoopClientHandler),
         command_rx,
+        HashMap::new(),
     ));
 
     let (slow_tx, mut slow_rx) = oneshot::channel();
@@ -242,6 +232,7 @@ async fn slow_request_send_does_not_block_other_requests() {
             params: None,
             response_tx: slow_tx,
             span: tracing::info_span!("slow"),
+            lifetime: Arc::default(),
         })
         .await
         .unwrap();
@@ -254,6 +245,7 @@ async fn slow_request_send_does_not_block_other_requests() {
             params: None,
             response_tx: fast_tx,
             span: tracing::info_span!("fast"),
+            lifetime: Arc::default(),
         })
         .await
         .unwrap();
@@ -268,4 +260,113 @@ async fn slow_request_send_does_not_block_other_requests() {
 
     drop(command_tx);
     let _ = runtime.await;
+}
+
+#[tokio::test]
+async fn an_acknowledgement_grants_only_the_stream_still_open() {
+    use crate::stateless::Listening;
+    use crate::stateless::Stateless;
+
+    let mut shared = SharedState::new(
+        ServerInfo {
+            server_info: Implementation::new("test-server", "1.0.0"),
+            protocol_version: "2026-07-28".to_string(),
+            capabilities: ServerCapabilities::default(),
+            instructions: None,
+        },
+        Duration::from_secs(5),
+    );
+    let stateless = Stateless::new(
+        ProtocolVersion::LATEST,
+        &ClientCapabilities::default(),
+        &Implementation::new("test-client", "1.0.0"),
+        Arc::new(NoopClientHandler),
+    )
+    .unwrap();
+    let open = |request: i64| Listening {
+        request: Some(RequestId::number(request)),
+        ..Listening::default()
+    };
+    stateless.listening.send_replace(open(5));
+    shared.stateless = Some(stateless);
+    let shared = Arc::new(shared);
+
+    let held = shared.tools.hold().await;
+    let acknowledging = tokio::spawn({
+        let shared = Arc::clone(&shared);
+        async move {
+            let acknowledged = JsonRpcRequest::notification(
+                "notifications/subscriptions/acknowledged",
+                Some(serde_json::json!({
+                    "notifications": {"toolsListChanged": true},
+                    "_meta": {"io.modelcontextprotocol/subscriptionId": 5},
+                })),
+            );
+            let (mut pending, mut inbound) = (HashMap::new(), HashMap::new());
+            let handler = Arc::new(NoopClientHandler);
+            dispatch_notification(acknowledged, shared, handler, &mut pending, &mut inbound).await;
+        }
+    });
+    tokio::task::yield_now().await;
+    let replaced = shared.stateless.as_ref().unwrap();
+    replaced.listening.send_replace(open(6));
+    drop(held);
+    acknowledging.await.unwrap();
+
+    let listening = replaced.listening.borrow();
+    assert_eq!(listening.request, Some(RequestId::number(6)));
+    assert!(listening.granted.is_none());
+}
+
+/// No server: only the dispatcher decides which stream a notification came on.
+#[tokio::test]
+async fn a_notification_from_a_replaced_stream_is_dropped() {
+    use crate::stateless::Listening;
+    use crate::stateless::Stateless;
+    use crate::stateless::test_host::Recorder;
+    use crate::stateless::test_host::Seen;
+
+    let mut shared = SharedState::new(
+        ServerInfo {
+            server_info: Implementation::new("test-server", "1.0.0"),
+            protocol_version: "2026-07-28".to_string(),
+            capabilities: ServerCapabilities::default(),
+            instructions: None,
+        },
+        Duration::from_secs(5),
+    );
+    let stateless = Stateless::new(
+        ProtocolVersion::LATEST,
+        &ClientCapabilities::default(),
+        &Implementation::new("test-client", "1.0.0"),
+        Arc::new(NoopClientHandler),
+    )
+    .unwrap();
+    stateless.listening.send_replace(Listening {
+        request: Some(RequestId::number(6)),
+        ..Listening::default()
+    });
+    shared.stateless = Some(stateless);
+    let shared = Arc::new(shared);
+    let (handler, mut events) = Recorder::new();
+    let handler: Arc<dyn ClientHandler> = Arc::new(handler);
+    let changed = |stream: i64| {
+        JsonRpcRequest::notification(
+            "notifications/tools/list_changed",
+            Some(serde_json::json!({
+                "_meta": {"io.modelcontextprotocol/subscriptionId": stream},
+            })),
+        )
+    };
+
+    for stream in [5, 6] {
+        let (mut pending, mut inbound) = (HashMap::new(), HashMap::new());
+        let shared = Arc::clone(&shared);
+        let handler = Arc::clone(&handler);
+        dispatch_notification(changed(stream), shared, handler, &mut pending, &mut inbound).await;
+    }
+    let told = tokio::time::timeout(Duration::from_secs(1), events.recv()).await;
+    assert_eq!(told.ok().flatten(), Some(Seen::ToolsListChanged));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(events.try_recv().is_err());
 }

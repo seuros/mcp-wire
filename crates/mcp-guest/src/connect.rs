@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::Map;
+use serde_json::Value;
+
 #[cfg(feature = "http")]
 use crate::auth::Authorizer;
 use crate::error::GuestError;
@@ -20,7 +23,13 @@ use crate::protocol::SamplingCapability;
 use crate::protocol::TasksCapability;
 use crate::protocol::UrlElicitationCapability;
 use crate::runtime::ConnectionOptions;
+use crate::runtime::ProtocolOptions;
+#[cfg(feature = "stdio")]
+use crate::runtime::Refused;
+#[cfg(feature = "http")]
 use crate::runtime::connect_with_transport;
+#[cfg(feature = "stdio")]
+use crate::runtime::connect_within;
 use crate::session::McpSession;
 #[cfg(feature = "http")]
 use crate::transport::http::HttpClientConfig;
@@ -51,6 +60,7 @@ pub fn stdio(command: &str, args: &[String]) -> StdioBuilder {
         capabilities: ClientCapabilities::default(),
         handler: Arc::new(NoopClientHandler),
         default_timeout: Duration::from_secs(30),
+        protocol: ProtocolOptions::default(),
     }
 }
 
@@ -66,6 +76,7 @@ pub fn http(endpoint: &str) -> HttpBuilder {
         capabilities: ClientCapabilities::default(),
         handler: Arc::new(NoopClientHandler),
         default_timeout: Duration::from_secs(30),
+        protocol: ProtocolOptions::default(),
     }
 }
 
@@ -76,6 +87,7 @@ pub struct StdioBuilder {
     capabilities: ClientCapabilities,
     handler: Arc<dyn ClientHandler>,
     default_timeout: Duration,
+    protocol: ProtocolOptions,
 }
 
 #[cfg(feature = "http")]
@@ -89,6 +101,7 @@ pub struct HttpBuilder {
     capabilities: ClientCapabilities,
     handler: Arc<dyn ClientHandler>,
     default_timeout: Duration,
+    protocol: ProtocolOptions,
 }
 
 macro_rules! impl_session_builder {
@@ -175,12 +188,28 @@ macro_rules! impl_session_builder {
                 self
             }
 
+            /// Use the 2025-11-25 session protocol even when the server offers a stateless one.
+            pub fn sessions_only(mut self) -> Self {
+                self.protocol.sessions_only = true;
+                self
+            }
+
+            /// Extra `_meta` entries for each outgoing request, by method; the client's keys win.
+            pub fn request_meta<F>(mut self, meta: F) -> Self
+            where
+                F: Fn(&str) -> Option<Map<String, Value>> + Send + Sync + 'static,
+            {
+                self.protocol.request_meta = Some(Arc::new(meta));
+                self
+            }
+
             fn into_options(self) -> ConnectionOptions {
                 ConnectionOptions {
                     client_info: self.client_info,
                     capabilities: self.capabilities,
                     handler: self.handler,
                     default_timeout: self.default_timeout,
+                    protocol: self.protocol,
                 }
             }
         }
@@ -195,6 +224,22 @@ impl_session_builder!(StdioBuilder);
 
 #[cfg(feature = "http")]
 impl_session_builder!(HttpBuilder);
+
+#[cfg(feature = "stdio")]
+fn spawn_stdio(process: &StdioProcessConfig) -> Result<Arc<StdioTransport>, GuestError> {
+    let child = StdioChild::spawn(
+        &process.command,
+        &process.args,
+        &process.env,
+        process.cwd.as_deref(),
+    )?;
+    Ok(StdioTransport::new(
+        child,
+        process.write_timeout,
+        process.shutdown_timeout,
+        process.kill_timeout,
+    ))
+}
 
 #[cfg(feature = "stdio")]
 impl StdioBuilder {
@@ -231,20 +276,21 @@ impl StdioBuilder {
     }
 
     pub async fn connect(self) -> Result<McpSession, GuestError> {
-        let child = StdioChild::spawn(
-            &self.process.command,
-            &self.process.args,
-            &self.process.env,
-            self.process.cwd.as_deref(),
-        )?;
-        let transport = StdioTransport::new(
-            child,
-            self.process.write_timeout,
-            self.process.shutdown_timeout,
-            self.process.kill_timeout,
-        );
-
-        connect_with_transport(transport, self.into_options()).await
+        let deadline = tokio::time::Instant::now() + self.default_timeout;
+        let process = self.process.clone();
+        let mut options = self.into_options();
+        let probed = connect_within(spawn_stdio(&process)?, options.clone(), deadline).await;
+        match probed {
+            Err(Refused {
+                probe_lost: true, ..
+            }) => {
+                options.protocol.sessions_only = true;
+                connect_within(spawn_stdio(&process)?, options, deadline)
+                    .await
+                    .map_err(|refused| refused.error)
+            }
+            connected => connected.map_err(|refused| refused.error),
+        }
     }
 }
 
@@ -277,6 +323,7 @@ impl HttpBuilder {
     /// Ask `authorizer` for the `Authorization` header of every request, and
     /// let it refresh credentials once when the server answers 401. Takes
     /// precedence over [`Self::bearer_token`].
+    /// The connection serves one principal; another account needs a new connection.
     pub fn authorizer(mut self, authorizer: Arc<dyn Authorizer>) -> Self {
         self.authorizer = Some(authorizer);
         self
@@ -311,6 +358,9 @@ impl HttpBuilder {
             default_headers: std::mem::take(&mut self.default_headers),
             authorizer: self.authorizer.take(),
         });
+        self.protocol.link = Some(transport.link());
+        self.protocol.listen = self.open_sse_stream;
+        self.protocol.reconnect_delay = self.reconnect_delay;
 
         connect_with_transport(transport, self.into_options()).await
     }

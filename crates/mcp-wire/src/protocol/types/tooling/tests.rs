@@ -58,14 +58,17 @@ fn call_tool_result_roundtrips_complete_content_blocks() {
 }
 
 #[test]
-fn call_tool_result_rejects_non_object_structured_content() {
-    assert!(
-        serde_json::from_value::<CallToolResult>(json!({
-            "content": [],
-            "structuredContent": ["not", "an", "object"]
-        }))
-        .is_err()
-    );
+fn call_tool_result_keeps_any_structured_value_and_an_explicit_null() {
+    for structured in [json!(null), json!(["not", "an", "object"]), json!(7)] {
+        let wire = json!({"content": [], "structuredContent": structured});
+        let result: CallToolResult = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(result.structured_content, Some(structured));
+        assert_eq!(serde_json::to_value(&result).unwrap(), wire);
+        assert_eq!(result.into_value(), wire);
+    }
+    let absent: CallToolResult = serde_json::from_value(json!({"content": []})).unwrap();
+    assert_eq!(absent.structured_content, None);
+    assert_eq!(absent.into_value(), json!({"content": []}));
 }
 
 #[test]

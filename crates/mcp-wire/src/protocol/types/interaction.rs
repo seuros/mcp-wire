@@ -37,6 +37,27 @@ pub struct ListRootsResult {
     pub roots: Vec<Root>,
 }
 
+impl Root {
+    /// Convert to JSON, moving the URI, name and metadata.
+    pub fn into_value(self) -> Value {
+        let mut object = crate::utils::json_object([("uri".into(), Value::String(self.uri))]);
+        insert_string(&mut object, "name", self.name);
+        insert_object(&mut object, "_meta", self.meta);
+        Value::Object(object)
+    }
+}
+
+impl ListRootsResult {
+    /// Convert to JSON, moving every root.
+    pub fn into_value(self) -> Value {
+        let roots = self.roots.into_iter().map(Root::into_value).collect();
+        Value::Object(crate::utils::json_object([(
+            "roots".into(),
+            Value::Array(roots),
+        )]))
+    }
+}
+
 /// Notification that the client's root list has changed
 ///
 /// Servers should re-request the roots list when receiving this
@@ -255,9 +276,14 @@ pub enum SamplingContent {
         tool_use_id: String,
         /// Tool result content
         content: Vec<ContentBlock>,
-        /// Structured tool result for machine consumption
-        #[serde(rename = "structuredContent", skip_serializing_if = "Option::is_none")]
-        structured_content: Option<Map<String, Value>>,
+        /// Structured tool result for machine consumption: any JSON value (2026-07-28)
+        #[serde(
+            rename = "structuredContent",
+            default,
+            deserialize_with = "crate::content::types::present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        structured_content: Option<Value>,
         /// Whether the tool execution failed
         #[serde(rename = "isError", skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
@@ -362,7 +388,12 @@ impl SamplingContent {
                     "content".into(),
                     Value::Array(content.into_iter().map(ContentBlock::into_value).collect()),
                 );
-                insert_object(&mut object, "structuredContent", structured_content);
+                insert_with(
+                    &mut object,
+                    "structuredContent",
+                    structured_content,
+                    |value| value,
+                );
                 insert_with(&mut object, "isError", is_error, Value::Bool);
                 Value::Object(object)
             }

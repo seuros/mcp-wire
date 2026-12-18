@@ -296,3 +296,25 @@ fn sampling_validate_enforces_the_tool_use_rules() {
         );
     }
 }
+
+#[test]
+fn a_tool_result_carries_any_structured_json_value() {
+    for structured in [
+        json!({"ok": true}),
+        json!([1, 2]),
+        json!("done"),
+        json!(42),
+        json!(false),
+        json!(null),
+    ] {
+        let wire = json!({
+            "type": "tool_result",
+            "toolUseId": "call-1",
+            "content": [],
+            "structuredContent": structured,
+        });
+        let content: SamplingContent = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&content).unwrap(), wire);
+        assert_eq!(content.into_value(), wire);
+    }
+}

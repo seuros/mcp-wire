@@ -767,6 +767,15 @@ pub(crate) fn insert_with<T>(
     }
 }
 
+/// Read a present field as `Some`, an explicit `null` included.
+///
+/// # Errors
+///
+/// Fails when the field is not valid JSON.
+pub fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
 /// Insert an optional JSON object, moving its map.
 pub fn insert_object(
     object: &mut Map<String, Value>,

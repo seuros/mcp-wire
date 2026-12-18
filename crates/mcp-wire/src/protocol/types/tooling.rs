@@ -79,9 +79,13 @@ pub struct CallToolResult {
     /// Whether this result represents an error
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
-    /// Structured content for machine consumption
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub structured_content: Option<Map<String, Value>>,
+    /// Structured content for machine consumption: any JSON value (2026-07-28)
+    #[serde(
+        default,
+        deserialize_with = "crate::content::types::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub structured_content: Option<Value>,
     /// Response metadata
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Map<String, Value>>,
@@ -102,7 +106,12 @@ impl CallToolResult {
             ),
         );
         crate::content::types::insert_with(&mut object, "isError", self.is_error, Value::Bool);
-        insert_object(&mut object, "structuredContent", self.structured_content);
+        crate::content::types::insert_with(
+            &mut object,
+            "structuredContent",
+            self.structured_content,
+            |value| value,
+        );
         insert_object(&mut object, "_meta", self.meta);
         Value::Object(object)
     }

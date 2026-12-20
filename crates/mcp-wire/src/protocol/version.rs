@@ -3,6 +3,8 @@
 //! MCP supports multiple protocol versions. This module handles version negotiation
 //! between client and server.
 
+use thiserror::Error;
+
 use super::types::ErrorCode;
 
 /// Latest supported MCP protocol version
@@ -90,6 +92,7 @@ pub const JSON_RPC_VERSION: &str = "2.0";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     ProtocolVersion::ALL[0].as_str(),
     ProtocolVersion::ALL[1].as_str(),
+    ProtocolVersion::ALL[2].as_str(),
 ];
 
 /// Default minimum client versions
@@ -101,7 +104,9 @@ pub const DEFAULT_MIN_CLIENT_VERSIONS: &[(&str, &str)] =
 /// A protocol version this server speaks; a later revision compares greater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProtocolVersion {
-    /// MCP 2025-11-25, the last revision with `initialize` and sessions.
+    /// MCP 2025-06-18: sessions, but no tasks, URL elicitation, or sampling tools.
+    V2025_06_18,
+    /// MCP 2025-11-25, the newest revision with `initialize` and sessions.
     V2025_11_25,
     /// MCP 2026-07-28, stateless: every request carries its own `_meta`.
     V2026_07_28,
@@ -109,7 +114,7 @@ pub enum ProtocolVersion {
 
 impl ProtocolVersion {
     /// Every version, newest (preferred) first.
-    pub const ALL: [Self; 2] = [Self::V2026_07_28, Self::V2025_11_25];
+    pub const ALL: [Self; 3] = [Self::V2026_07_28, Self::V2025_11_25, Self::V2025_06_18];
 
     /// The newest version.
     pub const LATEST: Self = Self::ALL[0];
@@ -141,6 +146,7 @@ impl ProtocolVersion {
     /// The `protocolVersion` string.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::V2025_06_18 => "2025-06-18",
             Self::V2025_11_25 => "2025-11-25",
             Self::V2026_07_28 => "2026-07-28",
         }
@@ -151,6 +157,16 @@ impl std::fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Something a session's protocol version does not define, so its client is never sent it.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{feature} is not defined in protocol version {version}")]
+pub struct UnsupportedByVersion {
+    /// What was refused, such as `URL-mode elicitation`.
+    pub feature: String,
+    /// The session's protocol version.
+    pub version: ProtocolVersion,
 }
 
 /// Check if a protocol version is supported

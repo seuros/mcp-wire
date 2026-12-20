@@ -12,6 +12,6 @@ Serde in, serde out, no runtime. [`mcp-host`](https://crates.io/crates/mcp-host)
 cargo add mcp-wire
 ```
 
-Speaks MCP 2025-11-25 (sessions) and 2026-07-28 (stateless).
+Speaks MCP 2025-06-18 and 2025-11-25 (sessions) and 2026-07-28 (stateless).
 
 Requires Rust 1.99 or newer. BSD-3-Clause.

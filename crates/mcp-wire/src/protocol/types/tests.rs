@@ -575,7 +575,7 @@ fn stateless_errors_carry_their_data() {
     assert_eq!(
         version.data,
         Some(serde_json::json!({
-            "supported": ["2026-07-28", "2025-11-25"],
+            "supported": ["2026-07-28", "2025-11-25", "2025-06-18"],
             "requested": "2099-01-01",
         }))
     );

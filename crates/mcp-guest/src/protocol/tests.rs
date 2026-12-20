@@ -3,10 +3,13 @@ use super::*;
 #[test]
 fn the_client_speaks_both_protocols_and_initializes_with_the_handshake_one() {
     assert_eq!(latest_supported_protocol_version(), "2025-11-25");
-    assert_eq!(SUPPORTED_PROTOCOL_VERSIONS, ["2026-07-28", "2025-11-25"]);
+    assert_eq!(
+        SUPPORTED_PROTOCOL_VERSIONS,
+        ["2026-07-28", "2025-11-25", "2025-06-18"]
+    );
     assert!(is_supported_protocol_version("2025-11-25"));
     assert!(is_supported_protocol_version("2026-07-28"));
-    assert!(!is_supported_protocol_version("2025-06-18"));
+    assert!(is_supported_protocol_version("2025-06-18"));
 }
 
 #[test]

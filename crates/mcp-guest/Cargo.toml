@@ -54,7 +54,7 @@ tokio-stream = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
-mcp-host = { version = "0.40", default-features = false, features = ["stdio", "http", "macros"] }
+mcp-host = { version = "0.44", default-features = false, features = ["stdio", "http", "macros"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints.clippy]
